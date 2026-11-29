@@ -71,6 +71,7 @@ target_link_libraries(gaelco-preload PRIVATE
     X11
     Xxf86vm
     dl
+    m
 )
 
 set_target_properties(gaelco-preload PROPERTIES
