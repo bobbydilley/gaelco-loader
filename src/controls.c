@@ -302,8 +302,23 @@ int ringriders_inport(int port, char *value)
 
 static int ringriders_channel_value(int channel);
 
+/* Calibration state of one analog input (min/max learned as it moves). */
+struct tc_pote { int min, raw, max; float norm; };
+
+/* Ring Riders learns the lean pot's range the same way as Tokyo Cop's wheel
+ * (see tokyocop_ini_potes); widen it to the virtual handlebar's whole,
+ * symmetric range so a light push isn't full lean and the bike can't pull. */
+static void ringriders_learn_lean(void)
+{
+    struct tc_pote *lean = (struct tc_pote *)0x087e74a0;
+    int lo = WHEEL_CENTER - WHEEL_DEFLECT + 7, hi = WHEEL_CENTER + WHEEL_DEFLECT - 7;
+    if (lean->min > lo) lean->min = lo;
+    if (lean->max < hi) lean->max = hi;
+}
+
 int ringriders_intf_command(int cmd, int *value)
 {
+    ringriders_learn_lean();
     static int rr_log_enabled = -1;
 
     if (rr_log_enabled < 0)
@@ -591,6 +606,14 @@ int champrace_intf_command(int cmd, int *value)
         return 0; /* chute-2 coin-meter pulse count (unused) */
     }
 
+    if (cmd == 0x14)
+    {
+        /* IOFrontal::getSteerSpeed(): the wheel encoder's speed, centred on
+         * 0x80. Answering 0 read as the wheel spinning one way at full speed
+         * every frame and pulled the car to one side. */
+        return 0x80;
+    }
+
     if (cmd != 0x08 || value == NULL)
     {
         /* Sound / RS485 / camera / DAC etc. - report success, no payload. */
@@ -607,6 +630,33 @@ int champrace_intf_command(int cmd, int *value)
     }
 
     return result;
+}
+
+/*
+ * Tokyo Cop learns each pot's range as it moves (ProcesaPotes widens a min/max
+ * one step per frame) and steers by its midpoint, so a stick flicked further
+ * one way than the other pulls the car until the range evens out; a pedal
+ * likewise reads full at a partial press until it has been floored. Start the
+ * wheel (pot 0, stored inverted from port 0x44) and the pedals (pots 1-2) with
+ * their whole range already learned; ProcesaPotes keeps a margin of 7.
+ */
+void tokyocop_ini_potes(void)
+{
+    struct tc_pote *pote = (struct tc_pote *)0x08adabe0;
+    for (int i = 0; i < 4; i++)
+    {
+        pote[i].min = 0x8e;
+        pote[i].raw = 0x80;
+        pote[i].max = 0x72;
+        pote[i].norm = 0.0f;
+    }
+    pote[0].min = 0xFF - (WHEEL_CENTER + WHEEL_DEFLECT) + 7;
+    pote[0].max = 0xFF - (WHEEL_CENTER - WHEEL_DEFLECT) - 7;
+    for (int i = 1; i <= 2; i++) /* pedals, 0x00 released to 0xFF floored */
+    {
+        pote[i].min = 0x00 + 7;
+        pote[i].max = 0xFF - 7;
+    }
 }
 
 /*
