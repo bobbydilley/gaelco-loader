@@ -792,6 +792,17 @@ static void *input_thread_main(void *unused)
     return NULL;
 }
 
+/* Exit at the render thread's next frame, falling back to exiting here if
+ * it has stopped presenting. */
+static void controls_exit(void)
+{
+    input_thread_running = 0;
+    graphics_request_exit();
+    for (int i = 0; i < 200; i++) usleep(10000);
+    if (!graphics_claim_exit()) for (;;) pause();
+    exit(0);
+}
+
 void controls_handle_event(const SDL_Event *event)
 {
     if (!event)
@@ -802,8 +813,7 @@ void controls_handle_event(const SDL_Event *event)
     if (event->type == SDL_QUIT)
     {
         fprintf(stderr, "[controls] SDL_QUIT received\n");
-        input_thread_running = 0;
-        exit(0);
+        controls_exit();
     }
 
     if (event->type == SDL_WINDOWEVENT &&
@@ -833,8 +843,7 @@ void controls_handle_event(const SDL_Event *event)
         !event->key.repeat)
     {
         fprintf(stderr, "[controls] Alt+F4 -> exit\n");
-        input_thread_running = 0;
-        exit(0);
+        controls_exit();
     }
 
     /* -------- Game controller (batocera pad) -------- */

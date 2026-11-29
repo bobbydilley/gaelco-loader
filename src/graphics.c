@@ -985,10 +985,19 @@ static void graphics_present_scale(void)
     if (p_ActiveTexture) p_ActiveTexture((unsigned)save_tu);
 }
 
+/* Exit is requested from the input thread but carried out here, between
+ * frames: exiting under an in-flight draw lets the preload destructor tear
+ * the GL context down beneath it and the driver crashes. */
+static volatile int exit_requested, exit_claimed;
+void graphics_request_exit(void) { exit_requested = 1; }
+int graphics_claim_exit(void) { return __sync_lock_test_and_set(&exit_claimed, 1) == 0; }
+
 void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 {
     (void)dpy;
     (void)drawable;
+
+    if (exit_requested && graphics_claim_exit()) exit(0);
 
     if (sdl_window)
     {
