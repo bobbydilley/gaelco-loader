@@ -31,6 +31,7 @@ static void initDetours(void)
         detourFunction(0x080e6c14, (void *)controls_read_test_button);
         detourFunction(0x080e6e4c, (void *)controls_read_port);
         detourFunction(0x0808c150, (void *)tokyocop_ini_potes);
+        detourFunction(0x080e6e78, (void *)tokyocop_outport); /* iolinux::outport */
 
         /*
          * The game's own G3Dintf_sound methods all bottom out in add_comm(),

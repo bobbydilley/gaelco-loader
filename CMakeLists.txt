@@ -48,6 +48,7 @@ add_library(gaelco-preload SHARED
     src/sound.c
     src/filesystem.c
     src/utils.c
+    src/ffb.c
 )
 
 target_include_directories(gaelco-preload PRIVATE
@@ -71,6 +72,7 @@ target_link_libraries(gaelco-preload PRIVATE
     X11
     Xxf86vm
     dl
+    m
 )
 
 set_target_properties(gaelco-preload PROPERTIES

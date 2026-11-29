@@ -42,5 +42,6 @@ void controls_stop_input_thread(void);
 void controls_reset_input_state(void);
 
 void tokyocop_ini_potes(void);
+int tokyocop_outport(void *self, int port, char *value);
 
 #endif
