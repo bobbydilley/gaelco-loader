@@ -221,6 +221,20 @@ FILE *fopen64(const char *pathname, const char *mode)
 }
 
 /*
+ * The games shell out for cabinet maintenance - copying update binaries over
+ * themselves, remounting the root filesystem read-write, setting the RTC.
+ * None of it applies off the cabinet, and it would run against the host as
+ * whoever runs the game, so report success without running anything.
+ */
+int system(const char *command)
+{
+    if (!command)
+        return 1;
+    fprintf(stderr, "[filesystem] not running: %s\n", command);
+    return 0;
+}
+
+/*
  * Championship Tuning Race's DataServer lowers a worker thread's scheduling
  * priority (ficaBaixaPrioritat) with a thread handle that is null in this
  * environment, so glibc dereferences null and the game segfaults. Guard the
