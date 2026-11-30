@@ -58,6 +58,7 @@ add_library(gaelco-preload SHARED
     src/chdfs.c
     src/vfs.c
     src/ffb.c
+    src/glu.c
 )
 
 target_include_directories(gaelco-preload PRIVATE
@@ -66,6 +67,8 @@ target_include_directories(gaelco-preload PRIVATE
 
 target_compile_options(gaelco-preload PRIVATE
     -m32
+    # The games only keep the stack 4-byte aligned; realign before calling SSE code
+    -mincoming-stack-boundary=2
     -fPIC
     -fno-stack-protector
     ${SDL2_CFLAGS_LIST}
