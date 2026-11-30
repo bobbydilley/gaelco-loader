@@ -27,6 +27,11 @@ extern int graphics_scaling_active;
 int graphics_init_window(int width, int height);
 void graphics_show_window(void);
 void graphics_shutdown(void);
+
+/* Ask the render thread to exit at its next frame; claim the exit (returns
+ * 1 once) before calling exit() from any other thread. */
+void graphics_request_exit(void);
+int graphics_claim_exit(void);
 Display *graphics_get_display(void);
 Window graphics_get_window(void);
 int graphics_is_sdl_window(Window window);
