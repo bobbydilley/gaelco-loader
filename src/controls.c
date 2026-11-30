@@ -6,6 +6,7 @@
 
 #include "controls.h"
 #include "graphics.h"
+#include "ffb.h"
 #include "utils.h"
 
 volatile int virtual_test_button = 0;
@@ -319,6 +320,17 @@ static void ringriders_learn_lean(void)
 int ringriders_intf_command(int cmd, int *value)
 {
     ringriders_learn_lean();
+
+    /* Output channels (G3Dintf_ports): 4/5 drive the handlebar motor one way
+     * or the other, 6/7 the vibrator. */
+    if (cmd == 0x09 && value)
+    {
+        static int motor[2];
+        int ch = value[0], v = value[1] & 0xFF;
+        if (ch == 4 || ch == 5) { motor[ch - 4] = v; ffb_set_motor((motor[1] - motor[0]) / 255.0f); }
+        else if (ch == 6 || ch == 7) ffb_set_vibration(v / 255.0f);
+        return 0;
+    }
     static int rr_log_enabled = -1;
 
     if (rr_log_enabled < 0)
@@ -606,6 +618,15 @@ int champrace_intf_command(int cmd, int *value)
         return 0; /* chute-2 coin-meter pulse count (unused) */
     }
 
+    /* Output channels: 4/5 drive the wheel motor (4 pushes left, 5 right). */
+    if (cmd == 0x09 && value)
+    {
+        static int motor[2];
+        int ch = value[0], v = value[1] & 0xFF;
+        if (ch == 4 || ch == 5) { motor[ch - 4] = v; ffb_set_motor((motor[1] - motor[0]) / 255.0f); }
+        return 0;
+    }
+
     if (cmd == 0x14)
     {
         /* IOFrontal::getSteerSpeed(): the wheel encoder's speed, centred on
@@ -630,6 +651,22 @@ int champrace_intf_command(int cmd, int *value)
     }
 
     return result;
+}
+
+/*
+ * Tokyo Cop's outputs go through iolinux::outport(); G3Dintf_ports::set_motor
+ * drives the wheel motor on port 0x44 (pushing right) or 0x45 (left).
+ */
+int tokyocop_outport(void *self, int port, char *value)
+{
+    static int motor[2];
+    (void)self;
+    if (value && (port == 0x44 || port == 0x45))
+    {
+        motor[port - 0x44] = (unsigned char)*value;
+        ffb_set_motor((motor[0] - motor[1]) / 255.0f);
+    }
+    return 0;
 }
 
 /*
@@ -709,10 +746,12 @@ void controls_open_gamepads(void)
 
     for (int i = 0; i < SDL_NumJoysticks(); i++)
     {
-        if (SDL_IsGameController(i) && SDL_GameControllerOpen(i))
+        SDL_GameController *gc;
+        if (SDL_IsGameController(i) && (gc = SDL_GameControllerOpen(i)))
         {
             fprintf(stderr, "[controls] opened gamepad %d: %s\n",
                     i, SDL_GameControllerNameForIndex(i));
+            ffb_attach(gc);
         }
     }
 }
@@ -745,6 +784,7 @@ static void *input_thread_main(void *unused)
             controls_handle_event(&event);
         }
 
+        ffb_update();
         usleep(5000);
     }
 
@@ -800,7 +840,13 @@ void controls_handle_event(const SDL_Event *event)
     /* -------- Game controller (batocera pad) -------- */
     if (event->type == SDL_CONTROLLERDEVICEADDED)
     {
-        SDL_GameControllerOpen(event->cdevice.which);
+        ffb_attach(SDL_GameControllerOpen(event->cdevice.which));
+        return;
+    }
+
+    if (event->type == SDL_CONTROLLERDEVICEREMOVED)
+    {
+        ffb_detach(event->cdevice.which);
         return;
     }
 
@@ -1102,3 +1148,4 @@ void controls_reset_input_state(void)
     virtual_gear_up = 0;
     virtual_gear_down = 0;
 }
+

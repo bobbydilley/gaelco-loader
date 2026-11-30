@@ -19,6 +19,9 @@
  *     height     = 960
  *     keep_aspect = 1
  *     integer_scale = 0
+ *
+ *     [controls]
+ *     force_feedback = 100
  */
 
 typedef struct
@@ -30,6 +33,7 @@ typedef struct
     int render_height;
     int keep_aspect;   /* 1 = letterbox to preserve aspect, 0 = stretch   */
     int integer_scale; /* 1 = snap the letterbox scale to whole integers  */
+    int force_feedback; /* motor/vibration strength in %, 0 = off          */
 } gaelco_config_t;
 
 /* Parse gaelco.ini. Safe to call repeatedly; only the first call works. */

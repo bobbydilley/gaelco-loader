@@ -19,6 +19,18 @@ chmod +x GaelcoLoader-x86_64.AppImage
 ./GaelcoLoader-x86_64.AppImage /path/to/gameport
 ```
 
+## Force feedback
+
+The cabinets' motors drive the controller: the steering-wheel motor (Tokyo
+Cop, Championship Tuning Race) and the handlebar motor and vibrator (Ring
+Riders). A wheel with force feedback feels them as a force on its axis; any
+other controller rumbles. Set the strength in `gaelco.ini`, 0 to turn it off:
+
+```
+[controls]
+force_feedback = 100
+```
+
 ## Building
 
 ```

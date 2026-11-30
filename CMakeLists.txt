@@ -48,6 +48,7 @@ add_library(gaelco-preload SHARED
     src/sound.c
     src/filesystem.c
     src/utils.c
+    src/ffb.c
 )
 
 target_include_directories(gaelco-preload PRIVATE

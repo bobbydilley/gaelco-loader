@@ -23,6 +23,7 @@ static gaelco_config_t cfg = {
     .render_height = 480,
     .keep_aspect = 1,
     .integer_scale = 0,
+    .force_feedback = 100,
 };
 
 static int cfg_loaded = 0;
@@ -91,6 +92,12 @@ static void apply_kv(const char *key, const char *val)
     else if (!strcasecmp(key, "integer_scale") || !strcasecmp(key, "integerscale"))
     {
         cfg.integer_scale = parse_bool(val, cfg.integer_scale);
+    }
+    else if (!strcasecmp(key, "force_feedback") || !strcasecmp(key, "rumble"))
+    {
+        /* a percentage, or on/off */
+        int pct = atoi(val);
+        cfg.force_feedback = (pct > 1 || !strcmp(val, "0")) ? pct : parse_bool(val, 1) ? 100 : 0;
     }
     else
     {
