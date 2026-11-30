@@ -39,6 +39,33 @@
  */
 
 SDL_Window *sdl_window = NULL;
+
+/* A driver that implements the NV extensions itself (NVIDIA's) runs the games
+ * natively: every emulated entry point passes straight through. Set
+ * GAELCO_NV_EMULATION=1 to use the GLSL translation anyway. */
+static int nv_native, vw_native;
+
+static int has_ext(const char *ext, const char *name)
+{
+    size_t n = strlen(name);
+    for (const char *p = ext; (p = strstr(p, name)); p += n)
+        if ((p == ext || p[-1] == ' ') && (p[n] == ' ' || p[n] == '\0')) return 1;
+    return 0;
+}
+
+static void nv_detect(void)
+{
+    const char *(*gs)(unsigned) = (const char *(*)(unsigned))dlsym(RTLD_NEXT, "glGetString");
+    const char *ext = gs ? gs(0x1F03 /* GL_EXTENSIONS */) : NULL;
+    const char *force = getenv("GAELCO_NV_EMULATION");
+    nv_native = ext && !(force && *force && *force != '0') &&
+                has_ext(ext, "GL_NV_register_combiners") && has_ext(ext, "GL_NV_register_combiners2") &&
+                has_ext(ext, "GL_NV_vertex_program") && has_ext(ext, "GL_NV_vertex_program1_1");
+    vw_native = nv_native && has_ext(ext, "GL_EXT_vertex_weighting");
+    fprintf(stderr, "[graphics] NV extensions %s, vertex weighting %s\n",
+            nv_native ? "native" : "emulated", vw_native ? "native" : "emulated");
+}
+
 SDL_GLContext sdl_gl_context = NULL;
 Display *sdl_display = NULL;
 Window sdl_x11_window = None;
@@ -410,6 +437,7 @@ int graphics_init_window(int width, int height)
     else
     {
         SDL_GL_MakeCurrent(sdl_window, sdl_gl_context);
+        nv_detect();
         fprintf(stderr, "[graphics] SDL GL context ready\n");
 
         /* The game's boot/test screen draws at 640x480 coordinates before it
@@ -899,6 +927,7 @@ static void graphics_present_scale(void)
     }
     p_MatrixMode(0x1702 /* TEXTURE */); p_PushMatrix(); p_LoadIdentity();
     p_Disable(0x8620); /* VERTEX_PROGRAM (NV to the game, ARB to Mesa) */
+    if (nv_native) { p_Disable(0x8522); p_Disable(0x86DE); p_Disable(0x8870); } /* combiners, texture shader, fragment program */
     p_Disable(0x8804); /* FRAGMENT_PROGRAM_ARB */
     p_Disable(0x0B90); /* STENCIL_TEST */
     p_Disable(0x0BF2); /* COLOR_LOGIC_OP */
@@ -1875,6 +1904,7 @@ static unsigned rc_cube_units(void)
 
 static void rc_bind(void)
 {
+    if (nv_native) return;
     if (!RC.enabled)
     {
         /* Combiners off = Mesa's own fixed-function pipeline. */
@@ -1998,7 +2028,7 @@ static void dl_replay(unsigned id)
 
 void glNewList(unsigned list, unsigned mode)
 {
-    DLlist *l = dl_find(list, 1);
+    DLlist *l = nv_native ? NULL : dl_find(list, 1);
     if (l) { l->n = 0; dl_cur = (int)(l - dl_lists); dl_exec = (mode == 0x1301 /* COMPILE_AND_EXECUTE */); }
     static void (*real)(unsigned, unsigned);
     if (!real) real = dlsym(RTLD_NEXT, "glNewList");
@@ -2025,12 +2055,14 @@ void glCallList(unsigned list)
 
 void glCombinerParameteriNV(unsigned pname, int param)
 {
+    if (nv_native) { static void (*r)(unsigned,int); if (!r) r = dlsym(RTLD_NEXT, "glCombinerParameteriNV"); if (r) r(pname, param); return; }
     { unsigned u[2] = {pname, (unsigned)param}; if (!dl_rec(DL_CPI, u, 2, NULL, 0)) return; }
     rc_init_defaults();
     if (pname == RC_NUM_GENERAL_COMBINERS_NV) { RC.num = param; RC.dirty = 1; }
 }
 void glCombinerParameterfvNV(unsigned pname, const float *params)
 {
+    if (nv_native) { static void (*r)(unsigned,const float*); if (!r) r = dlsym(RTLD_NEXT, "glCombinerParameterfvNV"); if (r) r(pname, params); return; }
     if (params) { unsigned u = pname; int n = (pname == RC_CONSTANT_COLOR0_NV || pname == RC_CONSTANT_COLOR1_NV) ? 4 : 1; if (!dl_rec(DL_CPF, &u, 1, params, n)) return; }
     rc_init_defaults();
     if (!params) return;
@@ -2040,6 +2072,7 @@ void glCombinerParameterfvNV(unsigned pname, const float *params)
 }
 void glCombinerStageParameterfvNV(unsigned stage, unsigned pname, const float *params)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,const float*); if (!r) r = dlsym(RTLD_NEXT, "glCombinerStageParameterfvNV"); if (r) r(stage, pname, params); return; }
     if (params) { unsigned u[2] = {stage, pname}; if (!dl_rec(DL_CSP, u, 2, params, 4)) return; }
     int s = (int)(stage - RC_COMBINER0_NV);
     if (s < 0 || s >= 8 || !params) return;
@@ -2048,6 +2081,7 @@ void glCombinerStageParameterfvNV(unsigned stage, unsigned pname, const float *p
 }
 void glCombinerInputNV(unsigned stage, unsigned portion, unsigned variable, unsigned input, unsigned mapping, unsigned usage)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned); if (!r) r = dlsym(RTLD_NEXT, "glCombinerInputNV"); if (r) r(stage, portion, variable, input, mapping, usage); return; }
     { unsigned u[6] = {stage, portion, variable, input, mapping, usage}; if (!dl_rec(DL_CIN, u, 6, NULL, 0)) return; }
     rc_init_defaults();
     RCportion *p = rc_portion(stage, portion);
@@ -2062,6 +2096,7 @@ void glCombinerInputNV(unsigned stage, unsigned portion, unsigned variable, unsi
 }
 void glCombinerOutputNV(unsigned stage, unsigned portion, unsigned ab, unsigned cd, unsigned sum, unsigned scale, unsigned bias, unsigned char abDot, unsigned char cdDot, unsigned char mux)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned char,unsigned char,unsigned char); if (!r) r = dlsym(RTLD_NEXT, "glCombinerOutputNV"); if (r) r(stage, portion, ab, cd, sum, scale, bias, abDot, cdDot, mux); return; }
     { unsigned u[10] = {stage, portion, ab, cd, sum, scale, bias, abDot, cdDot, mux}; if (!dl_rec(DL_COUT, u, 10, NULL, 0)) return; }
     rc_init_defaults();
     RCportion *p = rc_portion(stage, portion);
@@ -2072,6 +2107,7 @@ void glCombinerOutputNV(unsigned stage, unsigned portion, unsigned ab, unsigned 
 }
 void glFinalCombinerInputNV(unsigned variable, unsigned input, unsigned mapping, unsigned usage)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,unsigned); if (!r) r = dlsym(RTLD_NEXT, "glFinalCombinerInputNV"); if (r) r(variable, input, mapping, usage); return; }
     { unsigned u[4] = {variable, input, mapping, usage}; if (!dl_rec(DL_FIN, u, 4, NULL, 0)) return; }
     rc_init_defaults();
     int i = (int)(variable - RC_VARIABLE_A_NV);
@@ -2085,6 +2121,7 @@ void glFinalCombinerInputNV(unsigned variable, unsigned input, unsigned mapping,
  * for its own scissor use, so that path is unaffected.) */
 void glTrackMatrixNV(unsigned target, unsigned address, unsigned matrix, unsigned transform)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,unsigned); if (!r) r = dlsym(RTLD_NEXT, "glTrackMatrixNV"); if (r) r(target, address, matrix, transform); return; }
     { unsigned u[4] = {target, address, matrix, transform}; if (!dl_rec(DL_TRACK, u, 4, NULL, 0)) return; }
     /* Keep one track per address. GL_NONE stops tracking it, so a program can
      * set that constant directly (CTR untracks the MVP for its render-to-
@@ -2112,6 +2149,7 @@ static void vp_set_const(unsigned index, float x, float y, float z, float w)
 }
 void glProgramParameter4fNV(unsigned target, unsigned index, float x, float y, float z, float w)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,float,float,float,float); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameter4fNV"); if (r) r(target, index, x, y, z, w); return; }
     { unsigned u[2] = {target, index}; float f[4] = {x, y, z, w}; if (!dl_rec(DL_PP, u, 2, f, 4)) return; }
     vp_set_const(index, x, y, z, w);
     static void (*real)(unsigned,unsigned,float,float,float,float) = NULL;
@@ -2120,6 +2158,7 @@ void glProgramParameter4fNV(unsigned target, unsigned index, float x, float y, f
 }
 void glProgramParameter4fvNV(unsigned target, unsigned index, const float *v)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,const float*); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameter4fvNV"); if (r) r(target, index, v); return; }
     glProgramParameter4fNV(target, index, v[0], v[1], v[2], v[3]);
     static void (*real)(unsigned,unsigned,const float*) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glProgramParameter4fvNV");
@@ -2127,6 +2166,7 @@ void glProgramParameter4fvNV(unsigned target, unsigned index, const float *v)
 }
 void glProgramParameter4dNV(unsigned target, unsigned index, double x, double y, double z, double w)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,double,double,double,double); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameter4dNV"); if (r) r(target, index, x, y, z, w); return; }
     glProgramParameter4fNV(target, index, (float)x, (float)y, (float)z, (float)w);
     static void (*real)(unsigned,unsigned,double,double,double,double)=NULL;
     if(!real) real=dlsym(RTLD_NEXT,"glProgramParameter4dNV");
@@ -2134,6 +2174,7 @@ void glProgramParameter4dNV(unsigned target, unsigned index, double x, double y,
 }
 void glProgramParameter4dvNV(unsigned target, unsigned index, const double *v)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,const double*); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameter4dvNV"); if (r) r(target, index, v); return; }
     glProgramParameter4fNV(target, index,(float)v[0],(float)v[1],(float)v[2],(float)v[3]);
     static void (*real)(unsigned,unsigned,const double*)=NULL;
     if(!real) real=dlsym(RTLD_NEXT,"glProgramParameter4dvNV");
@@ -2141,6 +2182,7 @@ void glProgramParameter4dvNV(unsigned target, unsigned index, const double *v)
 }
 void glProgramParameters4dvNV(unsigned target, unsigned index, unsigned count, const double *v)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,const double*); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameters4dvNV"); if (r) r(target, index, count, v); return; }
     for(unsigned i=0;i<count;i++) glProgramParameter4fNV(target, index+i,(float)v[i*4],(float)v[i*4+1],(float)v[i*4+2],(float)v[i*4+3]);
     static void (*real)(unsigned,unsigned,unsigned,const double*)=NULL;
     if(!real) real=dlsym(RTLD_NEXT,"glProgramParameters4dvNV");
@@ -2148,6 +2190,7 @@ void glProgramParameters4dvNV(unsigned target, unsigned index, unsigned count, c
 }
 void glProgramParameters4fvNV(unsigned target, unsigned index, unsigned count, const float *v)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,unsigned,const float*); if (!r) r = dlsym(RTLD_NEXT, "glProgramParameters4fvNV"); if (r) r(target, index, count, v); return; }
     for (unsigned i = 0; i < count; i++) glProgramParameter4fNV(target, index+i, v[i*4], v[i*4+1], v[i*4+2], v[i*4+3]);
     static void (*real)(unsigned,unsigned,unsigned,const float*) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glProgramParameters4fvNV");
@@ -2155,6 +2198,7 @@ void glProgramParameters4fvNV(unsigned target, unsigned index, unsigned count, c
 }
 void glLoadProgramNV(unsigned target, unsigned id, int len, const unsigned char *prog)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned,int,const unsigned char*); if (!r) r = dlsym(RTLD_NEXT, "glLoadProgramNV"); if (r) r(target, id, len, prog); return; }
     VPprog *vpp = vp_by_id(id);
     if (!vpp && vp_nprog < VP_MAXPROG) { vpp = &vp_prog[vp_nprog++]; vpp->id = id; }
     if (vpp) {
@@ -2171,6 +2215,7 @@ void glLoadProgramNV(unsigned target, unsigned id, int len, const unsigned char 
 }
 void glBindProgramNV(unsigned target, unsigned id)
 {
+    if (nv_native) { static void (*r)(unsigned,unsigned); if (!r) r = dlsym(RTLD_NEXT, "glBindProgramNV"); if (r) r(target, id); return; }
     { unsigned u[2] = {target, id}; if (!dl_rec(DL_BIND, u, 2, NULL, 0)) return; }
     if (target == 0x8620 /* VERTEX_PROGRAM_NV */) {
         vp_cur = -1;
@@ -2184,6 +2229,7 @@ void glBindProgramNV(unsigned target, unsigned id)
 static void vw_set(int on);
 void glEnable(unsigned cap)
 {
+    if (nv_native && (cap != 0x8509 /* GL_VERTEX_WEIGHTING_EXT */ || vw_native)) { static void (*r)(unsigned); if (!r) r = dlsym(RTLD_NEXT, "glEnable"); if (r) r(cap); return; }
     if (cap == RC_REGISTER_COMBINERS_NV || cap == 0x8535 || cap == 0x8620) { unsigned u = cap; if (!dl_rec(DL_EN, &u, 1, NULL, 0)) return; }
     if (cap == RC_REGISTER_COMBINERS_NV)
     {
@@ -2199,6 +2245,7 @@ void glEnable(unsigned cap)
 }
 void glDisable(unsigned cap)
 {
+    if (nv_native && (cap != 0x8509 /* GL_VERTEX_WEIGHTING_EXT */ || vw_native)) { static void (*r)(unsigned); if (!r) r = dlsym(RTLD_NEXT, "glDisable"); if (r) r(cap); return; }
     if (cap == RC_REGISTER_COMBINERS_NV || cap == 0x8535 || cap == 0x8620) { unsigned u = cap; if (!dl_rec(DL_DIS, &u, 1, NULL, 0)) return; }
     if (cap == RC_REGISTER_COMBINERS_NV)
     {
@@ -2294,39 +2341,48 @@ gl_generic_fn glXGetProcAddressARB(const unsigned char *name)
 
 /* GL_NV_occlusion_query: report everything as visible so the games never cull
  * the scene when the absent hardware query would have returned a sample count. */
+/* In native mode these reach the driver's own NV implementation. */
+#define NV_FWD(name, proto, ...) do { if (nv_native) { static void (*r) proto; if (!r) r = (void (*) proto)dlsym(RTLD_NEXT, name); if (r) r(__VA_ARGS__); return; } } while (0)
+#define NV_FWDR(type, name, proto, ...) do { if (nv_native) { static type (*r) proto; if (!r) r = (type (*) proto)dlsym(RTLD_NEXT, name); if (r) return r(__VA_ARGS__); } } while (0)
+
 static unsigned nv_occ_next = 1;
-void glGenOcclusionQueriesNV(int n, unsigned *ids) { for (int i = 0; i < n; i++) ids[i] = nv_occ_next++; }
-void glDeleteOcclusionQueriesNV(int n, const unsigned *ids) { (void)n; (void)ids; }
-void glBeginOcclusionQueryNV(unsigned id) { (void)id; }
-void glEndOcclusionQueryNV(void) { }
+void glGenOcclusionQueriesNV(int n, unsigned *ids)
+{ NV_FWD("glGenOcclusionQueriesNV", (int, unsigned *), n, ids); for (int i = 0; i < n; i++) ids[i] = nv_occ_next++; }
+void glDeleteOcclusionQueriesNV(int n, const unsigned *ids)
+{ NV_FWD("glDeleteOcclusionQueriesNV", (int, const unsigned *), n, ids); }
+void glBeginOcclusionQueryNV(unsigned id) { NV_FWD("glBeginOcclusionQueryNV", (unsigned), id); }
+void glEndOcclusionQueryNV(void) { NV_FWD("glEndOcclusionQueryNV", (void)); }
 void glGetOcclusionQueryivNV(unsigned id, unsigned pname, int *params)
 {
-    (void)id;
+    NV_FWD("glGetOcclusionQueryivNV", (unsigned, unsigned, int *), id, pname, params);
     if (params) *params = (pname == 0x8867 /* PIXEL_COUNT_AVAILABLE_NV */) ? 1 : 0x7FFFFFFF;
 }
 void glGetOcclusionQueryuivNV(unsigned id, unsigned pname, unsigned *params)
 {
-    (void)id;
+    NV_FWD("glGetOcclusionQueryuivNV", (unsigned, unsigned, unsigned *), id, pname, params);
     if (params) *params = (pname == 0x8867) ? 1u : 0x7FFFFFFFu;
 }
-unsigned char glIsOcclusionQueryNV(unsigned id) { return id != 0; }
+unsigned char glIsOcclusionQueryNV(unsigned id) { NV_FWDR(unsigned char, "glIsOcclusionQueryNV", (unsigned), id); return id != 0; }
 
 /* GL_NV_fence: no GPU synchronisation is needed under this wrapper. */
 static unsigned nv_fence_next = 1;
-void glGenFencesNV(int n, unsigned *fences) { for (int i = 0; i < n; i++) fences[i] = nv_fence_next++; }
-void glDeleteFencesNV(int n, const unsigned *fences) { (void)n; (void)fences; }
-void glSetFenceNV(unsigned fence, unsigned condition) { (void)fence; (void)condition; }
-unsigned char glTestFenceNV(unsigned fence) { (void)fence; return 1; }
-void glFinishFenceNV(unsigned fence) { (void)fence; }
-unsigned char glIsFenceNV(unsigned fence) { return fence != 0; }
-void glGetFenceivNV(unsigned fence, unsigned pname, int *params) { (void)fence; (void)pname; if (params) *params = 1; }
+void glGenFencesNV(int n, unsigned *fences)
+{ NV_FWD("glGenFencesNV", (int, unsigned *), n, fences); for (int i = 0; i < n; i++) fences[i] = nv_fence_next++; }
+void glDeleteFencesNV(int n, const unsigned *fences) { NV_FWD("glDeleteFencesNV", (int, const unsigned *), n, fences); }
+void glSetFenceNV(unsigned fence, unsigned condition) { NV_FWD("glSetFenceNV", (unsigned, unsigned), fence, condition); }
+unsigned char glTestFenceNV(unsigned fence) { NV_FWDR(unsigned char, "glTestFenceNV", (unsigned), fence); return 1; }
+void glFinishFenceNV(unsigned fence) { NV_FWD("glFinishFenceNV", (unsigned), fence); }
+unsigned char glIsFenceNV(unsigned fence) { NV_FWDR(unsigned char, "glIsFenceNV", (unsigned), fence); return fence != 0; }
+void glGetFenceivNV(unsigned fence, unsigned pname, int *params)
+{ NV_FWD("glGetFenceivNV", (unsigned, unsigned, int *), fence, pname, params); if (params) *params = 1; }
 
 /* GL_NV_vertex_program: object-name generation (the program text itself is
  * translated to GLSL elsewhere). */
 static unsigned nv_prog_next = 1;
-void glGenProgramsNV(int n, unsigned *programs) { for (int i = 0; i < n; i++) programs[i] = nv_prog_next++; }
-void glDeleteProgramsNV(int n, const unsigned *programs) { (void)n; (void)programs; }
-unsigned char glIsProgramNV(unsigned id) { return id != 0; }
+void glGenProgramsNV(int n, unsigned *programs)
+{ NV_FWD("glGenProgramsNV", (int, unsigned *), n, programs); for (int i = 0; i < n; i++) programs[i] = nv_prog_next++; }
+void glDeleteProgramsNV(int n, const unsigned *programs) { NV_FWD("glDeleteProgramsNV", (int, const unsigned *), n, programs); }
+unsigned char glIsProgramNV(unsigned id) { NV_FWDR(unsigned char, "glIsProgramNV", (unsigned), id); return id != 0; }
 
 /* GL_EXT_vertex_weighting: Tokyo Cop skins its characters by blending two
  * modelview matrices per vertex, eye = w * (MV0 v) + (1 - w) * (MV1 v), with
@@ -2359,15 +2415,25 @@ static void vw_mult(const float *b)
 }
 
 void glVertexWeightPointerEXT(int size, unsigned type, int stride, const void *pointer)
-{ vw_w.size = size; vw_w.type = type; vw_w.stride = stride; vw_w.ptr = pointer; }
-void glVertexWeightfEXT(float weight) { vw_cur = weight; }
-void glVertexWeightfvEXT(const float *weight) { if (weight) vw_cur = weight[0]; }
+{
+    if (vw_native) { static void (*r)(int,unsigned,int,const void*); if (!r) r = dlsym(RTLD_NEXT, "glVertexWeightPointerEXT"); if (r) r(size, type, stride, pointer); return; }
+    vw_w.size = size; vw_w.type = type; vw_w.stride = stride; vw_w.ptr = pointer; }
+void glVertexWeightfEXT(float weight)
+{
+    if (vw_native) { static void (*r)(float); if (!r) r = dlsym(RTLD_NEXT, "glVertexWeightfEXT"); if (r) r(weight); return; }
+    vw_cur = weight;
+}
+void glVertexWeightfvEXT(const float *weight)
+{
+    if (vw_native) { static void (*r)(const float*); if (!r) r = dlsym(RTLD_NEXT, "glVertexWeightfvEXT"); if (r) r(weight); return; }
+    if (weight) vw_cur = weight[0];
+}
 
 #define VW_REAL(name, ret, args) static ret (*real) args; if (!real) real = (ret (*) args)dlsym(RTLD_NEXT, name)
 void glMatrixMode(unsigned mode)
 {
     vw_init();
-    vw_mode1 = (mode == VW_MODELVIEW1);
+    vw_mode1 = !vw_native && mode == VW_MODELVIEW1;
     if (vw_mode1) return;
     VW_REAL("glMatrixMode", void, (unsigned)); real(mode);
 }
@@ -2449,17 +2515,17 @@ static void vw_client(unsigned cap, int on)
 void glEnableClientState(unsigned cap)
 {
     vw_client(cap, 1);
-    if (cap == VW_WEIGHT_ARRAY) return;
+    if (cap == VW_WEIGHT_ARRAY && !vw_native) return;
     VW_REAL("glEnableClientState", void, (unsigned)); real(cap);
 }
 void glDisableClientState(unsigned cap)
 {
     vw_client(cap, 0);
-    if (cap == VW_WEIGHT_ARRAY) return;
+    if (cap == VW_WEIGHT_ARRAY && !vw_native) return;
     VW_REAL("glDisableClientState", void, (unsigned)); real(cap);
 }
 
-static void vw_set(int on) { vw_on = on; }
+static void vw_set(int on) { vw_on = on && !vw_native; }
 static float *vw_pos, *vw_nrm;
 static unsigned vw_cap;
 static int vw_active;
@@ -2567,3 +2633,5 @@ void glDrawElements(unsigned mode, int count, unsigned type, const void *indices
     if (real) real(mode, count, type, indices);
     vw_end();
 }
+
+
