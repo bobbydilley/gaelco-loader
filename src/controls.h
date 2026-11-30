@@ -14,6 +14,9 @@ extern volatile int virtual_volume_down;
 extern volatile int virtual_estop;
 extern volatile int virtual_steer_left;
 extern volatile int virtual_steer_right;
+extern volatile int virtual_steer_axis;
+extern volatile int virtual_accel_axis;
+extern volatile int virtual_brake_axis;
 extern volatile int virtual_accel;
 extern volatile int virtual_brake;
 extern volatile int virtual_gear_up;   /* Championship Tuning Race: shift up   */
@@ -33,6 +36,7 @@ int champrace_inport(int port, char *value);
 int champrace_intf_command(int cmd, int *value);
 void champrace_coin_pulse(void);
 void controls_handle_event(const SDL_Event *event);
+void controls_open_gamepads(void);
 void controls_start_input_thread(void);
 void controls_stop_input_thread(void);
 void controls_reset_input_state(void);
