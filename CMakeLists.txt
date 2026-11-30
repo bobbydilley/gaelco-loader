@@ -27,6 +27,13 @@ separate_arguments(SDL2_CFLAGS_LIST UNIX_COMMAND "${SDL2_CFLAGS}")
 separate_arguments(SDL2_LIBS_LIST UNIX_COMMAND "${SDL2_LIBS}")
 
 #
+# libchdr - runs the games straight from their MAME CHD disk images
+#
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(CHDR REQUIRED IMPORTED_TARGET libchdr)
+
+#
 # gaelco-preload.so
 #
 
@@ -48,6 +55,8 @@ add_library(gaelco-preload SHARED
     src/sound.c
     src/filesystem.c
     src/utils.c
+    src/chdfs.c
+    src/vfs.c
     src/ffb.c
 )
 
@@ -68,6 +77,7 @@ target_link_options(gaelco-preload PRIVATE
 )
 
 target_link_libraries(gaelco-preload PRIVATE
+    PkgConfig::CHDR
     ${SDL2_LIBS_LIST}
     X11
     Xxf86vm
@@ -86,6 +96,7 @@ set_target_properties(gaelco-preload PROPERTIES
 
 add_executable(gaelco
     src/gaelco.c
+    src/chdfs.c
 )
 
 target_compile_options(gaelco PRIVATE
@@ -94,4 +105,8 @@ target_compile_options(gaelco PRIVATE
 
 target_link_options(gaelco PRIVATE
     -m32
+)
+
+target_link_libraries(gaelco PRIVATE
+    PkgConfig::CHDR
 )

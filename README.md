@@ -16,6 +16,20 @@ every push to `master`), then:
 
 ```
 chmod +x GaelcoLoader-x86_64.AppImage
+./GaelcoLoader-x86_64.AppImage /path/to/rriders.chd
+```
+
+The games run straight from their MAME hard-disk images (`rriders.chd`,
+`tokyocop.chd`, `tuningrc.chd`); nothing needs extracting. The loader follows
+the cabinet's own start-up to find the game, reads it from the image and keeps
+what the game writes (high scores, operator settings) in
+`~/.local/share/gaelco-loader/<image name>` - set `GAELCO_SAVE_DIR` to put it
+elsewhere.
+
+A game already extracted from its image runs as before, by pointing the loader
+at its executable:
+
+```
 ./GaelcoLoader-x86_64.AppImage /path/to/gameport
 ```
 
@@ -32,6 +46,26 @@ force_feedback = 100
 ```
 
 ## Building
+
+The loader and the games are 32-bit, so it builds as i386. It needs the i386
+development files of:
+
+- [SDL2](https://www.libsdl.org/)
+- X11 and its XFree86-VidMode extension (`libX11`, `libXxf86vm`)
+- OpenGL
+- [libchdr](https://github.com/rtissera/libchdr), for the CHD images, with
+  zlib and zstd
+
+On Debian/Ubuntu, after `dpkg --add-architecture i386`:
+
+```
+apt install gcc-multilib g++-multilib cmake pkg-config \
+    libsdl2-dev:i386 libx11-dev:i386 libxxf86vm-dev:i386 libgl-dev:i386 \
+    zlib1g-dev:i386 libzstd-dev:i386
+```
+
+libchdr is not packaged there; build and install it for i386 (see the
+`Dockerfile` for the exact commands), then:
 
 ```
 cmake -S . -B build
