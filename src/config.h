@@ -7,8 +7,8 @@
  * The Gaelco games always render internally at a fixed resolution
  * (640x480 for Tokyo Cop). This lets the operator pick the real
  * window / fullscreen resolution; graphics.c scales that fixed render
- * up to the chosen output size, letterboxing to keep the 4:3 aspect
- * unless keep_aspect is turned off.
+ * up to the chosen output size, letterboxed to keep its aspect ratio
+ * unless aspect_ratio is stretch.
  *
  * gaelco.ini is looked for next to the game executable first, then in
  * the current working directory. Example:
@@ -17,7 +17,6 @@
  *     fullscreen = 1
  *     width      = 1280
  *     height     = 960
- *     keep_aspect = 1
  *     integer_scale = 0
  *     render_scale = 1
  *     filter = bilinear
@@ -45,11 +44,11 @@ typedef struct
     int height;        /* output window height (windowed only)            */
     int render_width;  /* internal resolution the game renders at         */
     int render_height;
-    int keep_aspect;   /* 1 = letterbox to preserve aspect, 0 = stretch   */
+    int stretch;       /* 1 = stretch the 4:3 picture to fill the output  */
     int integer_scale; /* 1 = snap the letterbox scale to whole integers  */
     int render_scale;  /* internal resolution multiplier, 0 = fit output   */
     int filter;        /* FILTER_*                                         */
-    double aspect;     /* frame aspect: 0 = the game's own, -1 = the screen's */
+    double aspect;     /* widened frame aspect: 0 = the game's own 4:3, -1 = the screen's */
     int widescreen_hud; /* 1 = move edge overlays out to the wider frame   */
     int crt_scanline;  /* crt filter strengths in %                        */
     int crt_mask;
