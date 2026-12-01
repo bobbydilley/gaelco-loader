@@ -574,6 +574,18 @@ static int champrace_channel_value(int channel)
     }
 }
 
+/* Mandos::readControls learns the wheel's range from the furthest it has
+ * seen (min/max start at 0xF0/0x0E and creep out 2 a frame) and centres on
+ * the middle of it, so steering further one way than the other made the car
+ * pull at rest. Pin the range to the virtual wheel's whole travel, 3 inside
+ * it so the game never moves it, which centres it on the rest position. */
+static void champrace_learn_wheel(void)
+{
+    volatile int *wheel = (volatile int *)0x0a009260; /* min, raw, max, normalised */
+    wheel[0] = 0xFF - (WHEEL_CENTER + WHEEL_DEFLECT) + 3;
+    wheel[2] = 0xFF - (WHEEL_CENTER - WHEEL_DEFLECT) - 3;
+}
+
 int champrace_intf_command(int cmd, int *value)
 {
     static int cr_log_enabled = -1;
@@ -594,6 +606,7 @@ int champrace_intf_command(int cmd, int *value)
     if (getGameCRC32() == CHAMPIONSHIP_TUNING_RACE)
     {
         *(volatile int *)0x866e6b0 = 0; /* creditosMinimosParaEmpezar */
+        champrace_learn_wheel();
     }
 
     if (cmd == 0x06)
