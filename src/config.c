@@ -24,6 +24,11 @@ static gaelco_config_t cfg = {
     .keep_aspect = 1,
     .integer_scale = 0,
     .render_scale = 1,
+    .filter = FILTER_BILINEAR,
+    .crt_scanline = 40,
+    .crt_mask = 30,
+    .crt_glow = 20,
+    .crt_curvature = 0,
     .force_feedback = 100,
 };
 
@@ -97,6 +102,28 @@ static void apply_kv(const char *key, const char *val)
     else if (!strcasecmp(key, "render_scale"))
     {
         cfg.render_scale = strcasecmp(val, "auto") ? atoi(val) : 0;
+    }
+    else if (!strcasecmp(key, "filter"))
+    {
+        static const char *names[] = {"bilinear", "nearest", "sharp", "fsr", "crt"};
+        for (int i = 0; i < (int)(sizeof(names) / sizeof(names[0])); i++)
+            if (!strcasecmp(val, names[i])) cfg.filter = i;
+    }
+    else if (!strcasecmp(key, "crt_scanline"))
+    {
+        cfg.crt_scanline = atoi(val);
+    }
+    else if (!strcasecmp(key, "crt_mask"))
+    {
+        cfg.crt_mask = atoi(val);
+    }
+    else if (!strcasecmp(key, "crt_glow"))
+    {
+        cfg.crt_glow = atoi(val);
+    }
+    else if (!strcasecmp(key, "crt_curvature"))
+    {
+        cfg.crt_curvature = atoi(val);
     }
     else if (!strcasecmp(key, "force_feedback") || !strcasecmp(key, "rumble"))
     {
@@ -243,10 +270,10 @@ void config_load(void)
     }
 
     fprintf(stderr,
-        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d\n",
+        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d filter=%d\n",
         cfg.fullscreen, cfg.width, cfg.height,
         cfg.render_width, cfg.render_height,
-        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale);
+        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale, cfg.filter);
 }
 
 const gaelco_config_t *config_get(void)

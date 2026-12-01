@@ -1120,8 +1120,9 @@ int _XF86VidModeGetGammaRamp(
  *  Everything the game does in pixels is scaled to match: viewports,     *
  *  frame copies into textures (whose textures are grown to the scaled     *
  *  size, so render-to-texture passes keep the resolution) and            *
- *  glDrawPixels. Without FBO support the frame stays in the back buffer  *
- *  and graphics_present_scale stretches it instead.                      *
+ *  glDrawPixels. The frame reaches the window through the chosen filter.  *
+ *  Without FBO support it stays in the back buffer and                   *
+ *  graphics_present_scale stretches it instead (bilinear only).          *
  * ===================================================================== */
 
 #define FB_FRAMEBUFFER       0x8D40
@@ -1134,7 +1135,7 @@ int _XF86VidModeGetGammaRamp(
 
 static int render_scale = 1;
 static unsigned fb_id, fb_copy, fb_small;
-static unsigned fb_colour_rb, fb_depth_rb, fb_small_rb;
+static unsigned fb_colour_tex, fb_depth_rb, fb_small_rb;
 static int fb_w, fb_h, fb_max_tex;
 static int game_viewport[4];
 static unsigned fb_grown[64];
@@ -1167,16 +1168,42 @@ static void (*fb_Disable)(unsigned);
 /* Last clear colour the game asked for, restored after the present pass. */
 static float game_clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
-/* Create (or resize) a framebuffer with an RGBA8 colour buffer and, given a
- * depth renderbuffer, a depth/stencil one. Returns 0 if incomplete. */
-static unsigned fb_target(unsigned fb, unsigned *colour, unsigned *depth, int w, int h)
+/* (Re)allocate an RGBA8 texture for drawing into, leaving the game's own
+ * binding alone. */
+static void fb_texture(unsigned *tex, int w, int h)
+{
+    int bound = 0;
+    fb_GetIntegerv(0x8069 /* TEXTURE_BINDING_2D */, &bound);
+    if (!*tex) fb_GenTextures(1, tex);
+    fb_BindTexture(0x0DE1, *tex);
+    fb_TexImage2D(0x0DE1, 0, 0x8058 /* RGBA8 */, w, h, 0, 0x1908, 0x1401, NULL);
+    fb_TexParameteri(0x0DE1, 0x2801 /* MIN_FILTER */, 0x2601 /* LINEAR */);
+    fb_TexParameteri(0x0DE1, 0x2800 /* MAG_FILTER */, 0x2601);
+    fb_TexParameteri(0x0DE1, 0x2802 /* WRAP_S */, 0x812F /* CLAMP_TO_EDGE */);
+    fb_TexParameteri(0x0DE1, 0x2803 /* WRAP_T */, 0x812F);
+    fb_TexParameteri(0x0DE1, 0x813D /* MAX_LEVEL */, 0);
+    fb_BindTexture(0x0DE1, (unsigned)bound);
+}
+
+/* Create (or resize) a framebuffer with an RGBA8 colour buffer (a texture when
+ * texture is set, so it can be filtered) and, given a depth renderbuffer, a
+ * depth/stencil one. Returns 0 if incomplete. */
+static unsigned fb_target(unsigned fb, unsigned *colour, unsigned *depth, int w, int h, int texture)
 {
     if (!fb) fb_GenFramebuffers(1, &fb);
     fb_BindFramebuffer(FB_FRAMEBUFFER, fb);
-    if (!*colour) fb_GenRenderbuffers(1, colour);
-    fb_BindRenderbuffer(FB_RENDERBUFFER, *colour);
-    fb_RenderbufferStorage(FB_RENDERBUFFER, 0x8058 /* RGBA8 */, w, h);
-    fb_FramebufferRenderbuffer(FB_FRAMEBUFFER, FB_COLOR_ATTACHMENT0, FB_RENDERBUFFER, *colour);
+    if (texture)
+    {
+        fb_texture(colour, w, h);
+        fb_FramebufferTexture2D(FB_FRAMEBUFFER, FB_COLOR_ATTACHMENT0, 0x0DE1, *colour, 0);
+    }
+    else
+    {
+        if (!*colour) fb_GenRenderbuffers(1, colour);
+        fb_BindRenderbuffer(FB_RENDERBUFFER, *colour);
+        fb_RenderbufferStorage(FB_RENDERBUFFER, 0x8058 /* RGBA8 */, w, h);
+        fb_FramebufferRenderbuffer(FB_FRAMEBUFFER, FB_COLOR_ATTACHMENT0, FB_RENDERBUFFER, *colour);
+    }
     if (depth)
     {
         if (!*depth) fb_GenRenderbuffers(1, depth);
@@ -1232,7 +1259,7 @@ static void fb_resize(void)
 
     fb_w = render_width * render_scale;
     fb_h = render_height * render_scale;
-    unsigned fb = fb_target(fb_id, &fb_colour_rb, &fb_depth_rb, fb_w, fb_h);
+    unsigned fb = fb_target(fb_id, &fb_colour_tex, &fb_depth_rb, fb_w, fb_h, 1);
     if (!fb)
     {
         fb_BindFramebuffer(FB_FRAMEBUFFER, 0);
@@ -1242,7 +1269,7 @@ static void fb_resize(void)
         return;
     }
     fb_id = fb;
-    if (fb_small) fb_small = fb_target(fb_small, &fb_small_rb, NULL, render_width, render_height);
+    if (fb_small) fb_small = fb_target(fb_small, &fb_small_rb, NULL, render_width, render_height, 0);
     fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
     fb_Viewport(0, 0, fb_w, fb_h);
     game_viewport[2] = render_width;
@@ -1251,7 +1278,350 @@ static void fb_resize(void)
     fprintf(stderr, "[graphics] off-screen frame %dx%d (render scale %d)\n", fb_w, fb_h, render_scale);
 }
 
-/* Blit the finished frame into the window. */
+/* ===================================================================== *
+ *  Present filters                                                       *
+ *                                                                       *
+ *  Shader passes that scale the off-screen frame to the window:          *
+ *  sharp bilinear, AMD FSR 1 (EASU upscale + RCAS sharpen) and a CRT     *
+ *  look. Bilinear and nearest are plain blits in fb_present.             *
+ * ===================================================================== */
+
+static const char *fl_vertex =
+    "#version 130\n"
+    "out vec2 uv;\n"
+    "void main() { uv = gl_MultiTexCoord0.xy; gl_Position = gl_Vertex; }\n";
+
+#define FL_HEADER \
+    "#version 130\n" \
+    "uniform sampler2D src;\n" \
+    "uniform vec2 src_size;\n" /* texels in src */ \
+    "uniform vec2 out_size;\n" /* pixels drawn */ \
+    "uniform vec2 lines;\n"    /* the game's own resolution */ \
+    "in vec2 uv;\n"
+
+static const char *fl_plain = FL_HEADER
+    "void main() { gl_FragColor = texture(src, uv); }\n";
+
+/* Keisho's sharp bilinear: hold each texel and blend only in the screen pixel
+ * straddling a texel edge. */
+static const char *fl_sharp = FL_HEADER
+    "void main() {\n"
+    "    vec2 t = uv * src_size;\n"
+    "    vec2 centre = floor(t) + 0.5;\n"
+    "    vec2 at = centre + clamp((t - centre) * (out_size / src_size), -0.5, 0.5);\n"
+    "    gl_FragColor = texture(src, at / src_size);\n"
+    "}\n";
+
+/* FSR 1 EASU and RCAS, after AMD FidelityFX Super Resolution 1.0:
+ * Copyright (c) 2021 Advanced Micro Devices, Inc. All rights reserved.
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ * THE SOFTWARE. */
+static const char *fl_easu = FL_HEADER
+    "vec3 tap(vec2 p) { return texelFetch(src, clamp(ivec2(p), ivec2(0), ivec2(src_size) - 1), 0).rgb; }\n"
+    "float luma(vec3 c) { return c.g + 0.5 * (c.r + c.b); }\n"
+    "void setf(inout vec2 dir, inout float len, float w, float a, float b, float c, float d, float e) {\n"
+    "    float lx = max(abs(d - c), abs(c - b)), dx = d - b;\n"
+    "    lx = clamp(abs(dx) / max(lx, 1e-5), 0.0, 1.0);\n"
+    "    float ly = max(abs(e - c), abs(c - a)), dy = e - a;\n"
+    "    ly = clamp(abs(dy) / max(ly, 1e-5), 0.0, 1.0);\n"
+    "    dir += vec2(dx, dy) * w;\n"
+    "    len += (lx * lx + ly * ly) * w;\n"
+    "}\n"
+    "void tapf(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len, float lob, float clp, vec3 c) {\n"
+    "    vec2 v = vec2(dot(off, dir), dot(off, vec2(-dir.y, dir.x))) * len;\n"
+    "    float d2 = min(dot(v, v), clp);\n"
+    "    float wb = 0.4 * d2 - 1.0, wa = lob * d2 - 1.0;\n"
+    "    wb = 1.5625 * wb * wb - 0.5625;\n"
+    "    float w = wb * wa * wa;\n"
+    "    ac += c * w;\n"
+    "    aw += w;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 pp = uv * src_size - 0.5;\n"
+    "    vec2 fp = floor(pp);\n"
+    "    pp -= fp;\n"
+    /*      b c
+     *    e f g h
+     *    i j k l
+     *      n o      */
+    "    vec3 b = tap(fp + vec2(0, -1)), c = tap(fp + vec2(1, -1));\n"
+    "    vec3 e = tap(fp + vec2(-1, 0)), f = tap(fp), g = tap(fp + vec2(1, 0)), h = tap(fp + vec2(2, 0));\n"
+    "    vec3 i = tap(fp + vec2(-1, 1)), j = tap(fp + vec2(0, 1)), k = tap(fp + vec2(1, 1)), l = tap(fp + vec2(2, 1));\n"
+    "    vec3 n = tap(fp + vec2(0, 2)), o = tap(fp + vec2(1, 2));\n"
+    "    float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(f), gL = luma(g), hL = luma(h);\n"
+    "    float iL = luma(i), jL = luma(j), kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(o);\n"
+    "    vec2 dir = vec2(0.0);\n"
+    "    float len = 0.0;\n"
+    "    setf(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+    "    setf(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n"
+    "    setf(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n"
+    "    setf(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);\n"
+    "    float dr = dot(dir, dir);\n"
+    "    bool zero = dr < 1.0 / 32768.0;\n"
+    "    dir = zero ? vec2(1.0, 0.0) : dir * inversesqrt(dr);\n"
+    "    len *= 0.5;\n"
+    "    len *= len;\n"
+    "    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+    "    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+    "    float lob = 0.5 - 0.29 * len, clp = 1.0 / lob;\n"
+    "    vec3 ac = vec3(0.0);\n"
+    "    float aw = 0.0;\n"
+    "    tapf(ac, aw, vec2(0, -1) - pp, dir, len2, lob, clp, b);\n"
+    "    tapf(ac, aw, vec2(1, -1) - pp, dir, len2, lob, clp, c);\n"
+    "    tapf(ac, aw, vec2(-1, 1) - pp, dir, len2, lob, clp, i);\n"
+    "    tapf(ac, aw, vec2(0, 1) - pp, dir, len2, lob, clp, j);\n"
+    "    tapf(ac, aw, vec2(0, 0) - pp, dir, len2, lob, clp, f);\n"
+    "    tapf(ac, aw, vec2(-1, 0) - pp, dir, len2, lob, clp, e);\n"
+    "    tapf(ac, aw, vec2(1, 1) - pp, dir, len2, lob, clp, k);\n"
+    "    tapf(ac, aw, vec2(2, 1) - pp, dir, len2, lob, clp, l);\n"
+    "    tapf(ac, aw, vec2(2, 0) - pp, dir, len2, lob, clp, h);\n"
+    "    tapf(ac, aw, vec2(1, 0) - pp, dir, len2, lob, clp, g);\n"
+    "    tapf(ac, aw, vec2(1, 2) - pp, dir, len2, lob, clp, o);\n"
+    "    tapf(ac, aw, vec2(0, 2) - pp, dir, len2, lob, clp, n);\n"
+    /* clamp to the nearest four texels to stop ringing */
+    "    vec3 lo = min(min(f, g), min(j, k)), hi = max(max(f, g), max(j, k));\n"
+    "    gl_FragColor = vec4(clamp(ac / aw, lo, hi), 1.0);\n"
+    "}\n";
+
+static const char *fl_rcas = FL_HEADER
+    "vec3 tap(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), ivec2(src_size) - 1), 0).rgb; }\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(uv * src_size);\n"
+    "    vec3 b = tap(p + ivec2(0, -1)), d = tap(p + ivec2(-1, 0)), e = tap(p);\n"
+    "    vec3 f = tap(p + ivec2(1, 0)), h = tap(p + ivec2(0, 1));\n"
+    "    vec3 lo = min(min(b, d), min(f, h)), hi = max(max(b, d), max(f, h));\n"
+    "    vec3 hit_lo = min(lo, e) / max(4.0 * hi, 1e-5);\n"
+    "    vec3 hit_hi = (1.0 - max(hi, e)) / min(4.0 * lo - 4.0, -1e-5);\n"
+    "    vec3 lobe3 = max(-hit_lo, hit_hi);\n"
+    "    float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * exp2(-0.2);\n"
+    "    gl_FragColor = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+    "}\n";
+
+/* The CRT filter from Keisho's present shader: scanlines on the game's own
+ * lines, an aperture grille on screen columns, glow and optional curvature.
+ * crt = scanline, mask, glow, curvature strengths, 0..1. */
+static const char *fl_crt = FL_HEADER
+    "uniform vec4 crt;\n"
+    "vec2 sample_uv(vec2 p) {\n"
+    "    vec2 scale = out_size / src_size;\n"
+    "    vec2 t = p * src_size;\n"
+    "    vec2 centre = floor(t) + 0.5;\n"
+    "    return (centre + clamp((t - centre) * scale, -0.5, 0.5)) / src_size;\n"
+    "}\n"
+    "vec2 curve(vec2 p, float amount) {\n"
+    "    vec2 c = p * 2.0 - 1.0;\n"
+    "    c *= 1.0 + amount * dot(c.yx, c.yx) * 0.25;\n"
+    "    return c * 0.5 + 0.5;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 frame = uv;\n"
+    "    if (crt.w > 0.0) {\n"
+    "        frame = curve(frame, crt.w);\n"
+    "        if (frame.x < 0.0 || frame.x > 1.0 || frame.y < 0.0 || frame.y > 1.0) {\n"
+    "            gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "            return;\n"
+    "        }\n"
+    "    }\n"
+    "    vec3 colour = texture(src, sample_uv(frame)).rgb;\n"
+    "    if (crt.z > 0.0) {\n"
+    "        vec2 r = 1.0 / lines;\n"
+    "        vec2 at = sample_uv(frame);\n"
+    "        vec3 blur = texture(src, at + vec2(r.x, 0.0)).rgb + texture(src, at - vec2(r.x, 0.0)).rgb\n"
+    "                  + texture(src, at + vec2(0.0, r.y)).rgb + texture(src, at - vec2(0.0, r.y)).rgb;\n"
+    "        colour = mix(colour, max(colour, blur * 0.25), crt.z);\n"
+    "    }\n"
+    "    if (crt.x > 0.0) {\n"
+    "        float s = 0.5 + 0.5 * cos(6.2831853 * frame.y * lines.y);\n"
+    "        colour *= 1.0 - crt.x * s;\n"
+    "    }\n"
+    "    if (crt.y > 0.0) {\n"
+    "        int phase = int(mod(frame.x * out_size.x, 3.0));\n"
+    "        vec3 tint = phase == 0 ? vec3(1.0, 0.7, 0.7) : phase == 1 ? vec3(0.7, 1.0, 0.7) : vec3(0.7, 0.7, 1.0);\n"
+    "        colour *= mix(vec3(1.0), tint, crt.y);\n"
+    "    }\n"
+    "    gl_FragColor = vec4(colour, 1.0);\n"
+    "}\n";
+
+enum { FL_PLAIN, FL_SHARP, FL_EASU, FL_RCAS, FL_CRT, FL_COUNT };
+static const char **fl_sources[FL_COUNT] = { &fl_plain, &fl_sharp, &fl_easu, &fl_rcas, &fl_crt };
+static unsigned fl_prog[FL_COUNT];
+static int fl_failed;
+static unsigned fl_mid, fl_mid_tex;
+static int fl_mid_w, fl_mid_h;
+
+static unsigned (*fl_CreateShader)(unsigned);
+static void (*fl_ShaderSource)(unsigned, int, const char *const *, const int *);
+static void (*fl_CompileShader)(unsigned);
+static void (*fl_GetShaderiv)(unsigned, unsigned, int *);
+static void (*fl_GetShaderInfoLog)(unsigned, int, int *, char *);
+static unsigned (*fl_CreateProgram)(void);
+static void (*fl_AttachShader)(unsigned, unsigned);
+static void (*fl_LinkProgram)(unsigned);
+static void (*fl_GetProgramiv)(unsigned, unsigned, int *);
+static void (*fl_UseProgram)(unsigned);
+static int (*fl_GetUniformLocation)(unsigned, const char *);
+static void (*fl_Uniform1i)(int, int);
+static void (*fl_Uniform2f)(int, float, float);
+static void (*fl_Uniform4f)(int, float, float, float, float);
+static void (*fl_ActiveTexture)(unsigned);
+static void (*fl_PushAttrib)(unsigned);
+static void (*fl_PopAttrib)(void);
+static void (*fl_PolygonMode)(unsigned, unsigned);
+static void (*fl_Begin)(unsigned);
+static void (*fl_End)(void);
+static void (*fl_TexCoord2f)(float, float);
+static void (*fl_Vertex2f)(float, float);
+
+static unsigned fl_shader(unsigned type, const char *src)
+{
+    unsigned sh = fl_CreateShader(type);
+    int ok = 0;
+    fl_ShaderSource(sh, 1, &src, NULL);
+    fl_CompileShader(sh);
+    fl_GetShaderiv(sh, 0x8B81 /* COMPILE_STATUS */, &ok);
+    if (!ok)
+    {
+        char log[1024] = "";
+        fl_GetShaderInfoLog(sh, sizeof(log), NULL, log);
+        fprintf(stderr, "[graphics] filter shader failed: %s\n", log);
+        return 0;
+    }
+    return sh;
+}
+
+static unsigned fl_program(int which)
+{
+    if (fl_prog[which] || fl_failed) return fl_prog[which];
+
+    static int resolved;
+    if (!resolved)
+    {
+        resolved = 1;
+#define FLP(v, n) (v = (__typeof__(v))SDL_GL_GetProcAddress(n))
+        if (!FLP(fl_CreateShader, "glCreateShader") || !FLP(fl_ShaderSource, "glShaderSource") ||
+            !FLP(fl_CompileShader, "glCompileShader") || !FLP(fl_GetShaderiv, "glGetShaderiv") ||
+            !FLP(fl_GetShaderInfoLog, "glGetShaderInfoLog") || !FLP(fl_CreateProgram, "glCreateProgram") ||
+            !FLP(fl_AttachShader, "glAttachShader") || !FLP(fl_LinkProgram, "glLinkProgram") ||
+            !FLP(fl_GetProgramiv, "glGetProgramiv") || !FLP(fl_UseProgram, "glUseProgram") ||
+            !FLP(fl_GetUniformLocation, "glGetUniformLocation") || !FLP(fl_Uniform1i, "glUniform1i") ||
+            !FLP(fl_Uniform2f, "glUniform2f") ||
+            !FLP(fl_Uniform4f, "glUniform4f") || !FLP(fl_ActiveTexture, "glActiveTexture") ||
+            !FLP(fl_PushAttrib, "glPushAttrib") || !FLP(fl_PopAttrib, "glPopAttrib") ||
+            !FLP(fl_PolygonMode, "glPolygonMode") || !FLP(fl_Begin, "glBegin") || !FLP(fl_End, "glEnd") ||
+            !FLP(fl_TexCoord2f, "glTexCoord2f") || !FLP(fl_Vertex2f, "glVertex2f"))
+            fl_failed = 1;
+#undef FLP
+    }
+
+    unsigned vs = fl_failed ? 0 : fl_shader(0x8B31 /* VERTEX_SHADER */, fl_vertex);
+    unsigned fs = vs ? fl_shader(0x8B30 /* FRAGMENT_SHADER */, *fl_sources[which]) : 0;
+    int ok = 0;
+    if (fs)
+    {
+        unsigned prog = fl_CreateProgram();
+        fl_AttachShader(prog, vs);
+        fl_AttachShader(prog, fs);
+        fl_LinkProgram(prog);
+        fl_GetProgramiv(prog, 0x8B82 /* LINK_STATUS */, &ok);
+        if (ok) fl_prog[which] = prog;
+    }
+    if (!ok)
+    {
+        fl_failed = 1;
+        fprintf(stderr, "[graphics] filter unavailable, using bilinear\n");
+    }
+    return fl_prog[which];
+}
+
+/* Draw tex (sw x sh texels) over the viewport x,y,w,h of the bound framebuffer. */
+static void fl_pass(unsigned prog, unsigned tex, int sw, int sh, int x, int y, int w, int h)
+{
+    fb_Viewport(x, y, w, h);
+    fl_UseProgram(prog);
+    fl_Uniform1i(fl_GetUniformLocation(prog, "src"), 0);
+    fl_Uniform2f(fl_GetUniformLocation(prog, "src_size"), (float)sw, (float)sh);
+    fl_Uniform2f(fl_GetUniformLocation(prog, "out_size"), (float)w, (float)h);
+    fl_Uniform2f(fl_GetUniformLocation(prog, "lines"), (float)render_width, (float)render_height);
+    const gaelco_config_t *cfg = config_get();
+    fl_Uniform4f(fl_GetUniformLocation(prog, "crt"), cfg->crt_scanline / 100.0f, cfg->crt_mask / 100.0f,
+        cfg->crt_glow / 100.0f, cfg->crt_curvature / 100.0f);
+    fb_BindTexture(0x0DE1, tex);
+    fl_Begin(0x0007 /* QUADS */);
+    fl_TexCoord2f(0.0f, 0.0f); fl_Vertex2f(-1.0f, -1.0f);
+    fl_TexCoord2f(1.0f, 0.0f); fl_Vertex2f(1.0f, -1.0f);
+    fl_TexCoord2f(1.0f, 1.0f); fl_Vertex2f(1.0f, 1.0f);
+    fl_TexCoord2f(0.0f, 1.0f); fl_Vertex2f(-1.0f, 1.0f);
+    fl_End();
+}
+
+/* Run the configured shader filter into the window's x,y,w,h. Returns 0 to
+ * leave it to the blit. */
+static int fl_present(int x, int y, int w, int h)
+{
+    int filter = config_get()->filter;
+    if (filter != FILTER_SHARP && filter != FILTER_FSR && filter != FILTER_CRT) return 0;
+
+    int fsr = filter == FILTER_FSR;
+    /* EASU only upscales; below that FSR is a bilinear scale and RCAS */
+    unsigned first = fl_program(!fsr ? (filter == FILTER_SHARP ? FL_SHARP : FL_CRT) : w > fb_w ? FL_EASU : FL_PLAIN);
+    unsigned rcas = fsr ? fl_program(FL_RCAS) : 0;
+    if (!first || (fsr && !rcas)) return 0;
+
+    if (fsr && (fl_mid_w != w || fl_mid_h != h))
+    {
+        fl_mid = fb_target(fl_mid, &fl_mid_tex, NULL, w, h, 1);
+        fl_mid_w = w;
+        fl_mid_h = h;
+        fb_BindFramebuffer(FB_READ_FRAMEBUFFER, fb_id);
+        fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, 0);
+    }
+    if (fsr && !fl_mid) return 0;
+
+    int unit = 0x84C0, prog = 0;
+    fb_GetIntegerv(0x84E0 /* ACTIVE_TEXTURE */, &unit);
+    fb_GetIntegerv(0x8B8D /* CURRENT_PROGRAM */, &prog);
+    fl_PushAttrib(0xFFFFFFFFu);
+    fl_ActiveTexture(0x84C0);
+    /* Leave out everything the game may have left switched on. */
+    static const unsigned off[] = {
+        0x0B71 /* DEPTH_TEST */, 0x0B90 /* STENCIL_TEST */, 0x0BE2 /* BLEND */, 0x0B44 /* CULL_FACE */,
+        0x0BC0 /* ALPHA_TEST */, 0x0BF2 /* COLOR_LOGIC_OP */, 0x8620 /* VERTEX_PROGRAM */,
+        0x8804 /* FRAGMENT_PROGRAM_ARB */, 0x0B60 /* FOG */,
+    };
+    for (unsigned i = 0; i < sizeof(off) / sizeof(off[0]); i++) fb_Disable(off[i]);
+    if (nv_native) { fb_Disable(0x8522); fb_Disable(0x86DE); fb_Disable(0x8870); }
+    fl_PolygonMode(0x0408 /* FRONT_AND_BACK */, 0x1B02 /* FILL */);
+
+    if (fsr)
+    {
+        fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fl_mid);
+        fl_pass(first, fb_colour_tex, fb_w, fb_h, 0, 0, w, h);
+        fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, 0);
+        fl_pass(rcas, fl_mid_tex, w, h, x, y, w, h);
+    }
+    else
+        fl_pass(first, fb_colour_tex, fb_w, fb_h, x, y, w, h);
+
+    fl_UseProgram((unsigned)prog);
+    fl_PopAttrib();
+    fl_ActiveTexture((unsigned)unit);
+    return 1;
+}
+
+/* Scale the finished frame into the window. */
 static int fb_present(void)
 {
     if (!fb_id) return 0;
@@ -1268,9 +1638,13 @@ static int fb_present(void)
     fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, 0);
     fb_ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     fb_Clear(0x4000 /* COLOR_BUFFER_BIT */);
-    int exact = cw % fb_w == 0 && ch % fb_h == 0;
-    fb_BlitFramebuffer(0, 0, fb_w, fb_h, cx, cy, cx + cw, cy + ch, 0x4000,
-        exact ? 0x2600 /* NEAREST */ : 0x2601 /* LINEAR */);
+    if (!fl_present(cx, cy, cw, ch))
+    {
+        int exact = cw % fb_w == 0 && ch % fb_h == 0;
+        int nearest = exact || config_get()->filter == FILTER_NEAREST;
+        fb_BlitFramebuffer(0, 0, fb_w, fb_h, cx, cy, cx + cw, cy + ch, 0x4000,
+            nearest ? 0x2600 /* NEAREST */ : 0x2601 /* LINEAR */);
+    }
     fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
 
     fb_ClearColor(game_clear_color[0], game_clear_color[1], game_clear_color[2], game_clear_color[3]);
@@ -1340,7 +1714,7 @@ void glCopyTexSubImage2D(unsigned target, int level, int xoff, int yoff, int x, 
     }
 
     /* Anything else gets a native-size copy, scaled down first. */
-    if (!fb_small && !(fb_small = fb_target(0, &fb_small_rb, NULL, render_width, render_height)))
+    if (!fb_small && !(fb_small = fb_target(0, &fb_small_rb, NULL, render_width, render_height, 0)))
     {
         fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
         return;
