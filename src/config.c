@@ -23,6 +23,7 @@ static gaelco_config_t cfg = {
     .render_height = 480,
     .keep_aspect = 1,
     .integer_scale = 0,
+    .render_scale = 1,
     .force_feedback = 100,
 };
 
@@ -92,6 +93,10 @@ static void apply_kv(const char *key, const char *val)
     else if (!strcasecmp(key, "integer_scale") || !strcasecmp(key, "integerscale"))
     {
         cfg.integer_scale = parse_bool(val, cfg.integer_scale);
+    }
+    else if (!strcasecmp(key, "render_scale"))
+    {
+        cfg.render_scale = strcasecmp(val, "auto") ? atoi(val) : 0;
     }
     else if (!strcasecmp(key, "force_feedback") || !strcasecmp(key, "rumble"))
     {
@@ -232,11 +237,16 @@ void config_load(void)
         cfg.render_height = 480;
     }
 
+    if (cfg.render_scale < 0 || cfg.render_scale > 8)
+    {
+        cfg.render_scale = 1;
+    }
+
     fprintf(stderr,
-        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d\n",
+        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d\n",
         cfg.fullscreen, cfg.width, cfg.height,
         cfg.render_width, cfg.render_height,
-        cfg.keep_aspect, cfg.integer_scale);
+        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale);
 }
 
 const gaelco_config_t *config_get(void)

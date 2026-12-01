@@ -28,8 +28,9 @@
  *   2. Let SDL create the GL context (it copes with GLVND / PRIME render
  *      offload); turn the game's classic glX{ChooseVisual,CreateContext,
  *      MakeCurrent,SwapBuffers} calls into thin wrappers over SDL's.
- *   3. Scale the game's fixed 640x480 render up to the window / fullscreen
- *      size from gaelco.ini, letterboxing to keep the 4:3 aspect.
+ *   3. Draw the game off-screen, optionally at a multiple of its fixed
+ *      resolution, and scale each frame to the window / fullscreen size
+ *      from gaelco.ini, letterboxing to keep the 4:3 aspect.
  *   4. Stub the two XFree86-VidMode gamma-ramp calls.
  *
  * There is deliberately NO emulation of NVIDIA-only GL extensions
@@ -65,6 +66,10 @@ static void nv_detect(void)
     fprintf(stderr, "[graphics] NV extensions %s, vertex weighting %s\n",
             nv_native ? "native" : "emulated", vw_native ? "native" : "emulated");
 }
+
+static void fb_init(void);
+static void fb_resize(void);
+static int fb_present(void);
 
 SDL_GLContext sdl_gl_context = NULL;
 Display *sdl_display = NULL;
@@ -440,19 +445,7 @@ int graphics_init_window(int width, int height)
         nv_detect();
         fprintf(stderr, "[graphics] SDL GL context ready\n");
 
-        /* The game's boot/test screen draws at 640x480 coordinates before it
-         * ever calls glViewport, so with the default full-window viewport it
-         * lands in a corner. Set the scaled viewport now so that content fills
-         * the screen like the rest of the game. */
-        if (graphics_scaling_active)
-        {
-            void (*vp)(int, int, int, int) =
-                (void (*)(int, int, int, int))dlsym(RTLD_NEXT, "glViewport");
-            if (vp)
-            {
-                vp(letterbox_x, letterbox_y, letterbox_w, letterbox_h);
-            }
-        }
+        fb_init();
     }
 
     creating_sdl = 0;
@@ -643,6 +636,7 @@ Window XCreateWindow(Display *display, Window parent, int x, int y, unsigned int
         }
 
         graphics_recompute_letterbox();
+        fb_resize();
     }
 
     return sdl_x11_window;
@@ -1001,7 +995,7 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 
     if (sdl_window)
     {
-        graphics_present_scale();
+        if (!fb_present()) graphics_present_scale();
         SDL_GL_SwapWindow(sdl_window);
         return;
     }
@@ -1119,82 +1113,347 @@ int _XF86VidModeGetGammaRamp(
 }
 
 /* ===================================================================== *
- *  Render-to-window scaling                                              *
+ *  Off-screen frame                                                      *
  *                                                                       *
- *  The game renders at a fixed render_width x render_height and sets its  *
- *  viewport in that space. We remap every glViewport into the scaled,    *
- *  aspect-preserved rectangle inside the real window and keep a matching  *
- *  glScissor enabled, so the game's own glClear/draws stay inside the    *
- *  image; glClear() paints the letterbox bars black each frame.          *
- *                                                                       *
- *  These are the only GL entry points we touch.                          *
+ *  The game draws into a framebuffer object render_scale times its       *
+ *  native size, which is blitted to the window, letterboxed, at swap.    *
+ *  Everything the game does in pixels is scaled to match: viewports,     *
+ *  frame copies into textures (whose textures are grown to the scaled     *
+ *  size, so render-to-texture passes keep the resolution) and            *
+ *  glDrawPixels. Without FBO support the frame stays in the back buffer  *
+ *  and graphics_present_scale stretches it instead.                      *
  * ===================================================================== */
 
-typedef void (*gl_clearcolor_t)(float, float, float, float);
-typedef void (*gl_clear_t)(unsigned int);
-typedef void (*gl_scissor_t)(int, int, int, int);
-typedef void (*gl_cap_t)(unsigned int);
-typedef void (*gl_viewport_t)(int, int, int, int);
+#define FB_FRAMEBUFFER       0x8D40
+#define FB_READ_FRAMEBUFFER  0x8CA8
+#define FB_DRAW_FRAMEBUFFER  0x8CA9
+#define FB_COLOR_ATTACHMENT0 0x8CE0
+#define FB_DEPTH_STENCIL     0x821A
+#define FB_RENDERBUFFER      0x8D41
+#define FB_COMPLETE          0x8CD5
 
-static gl_clearcolor_t real_glClearColor = NULL;
-static gl_clear_t real_glClear = NULL;
-static gl_scissor_t real_glScissor = NULL;
-static gl_cap_t real_glEnable_gl = NULL;
-static gl_cap_t real_glDisable_gl = NULL;
-static gl_viewport_t real_glViewport = NULL;
+static int render_scale = 1;
+static unsigned fb_id, fb_copy, fb_small;
+static unsigned fb_colour_rb, fb_depth_rb, fb_small_rb;
+static int fb_w, fb_h, fb_max_tex;
+static int game_viewport[4];
+static unsigned fb_grown[64];
+static int fb_ngrown;
 
-#define GAELCO_GL_SCISSOR_TEST      0x0C11
-#define GAELCO_GL_COLOR_BUFFER_BIT  0x00004000
-#define GAELCO_GL_DEPTH_BUFFER_BIT  0x00000100
+static void (*fb_GenFramebuffers)(int, unsigned *);
+static void (*fb_BindFramebuffer)(unsigned, unsigned);
+static void (*fb_FramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
+static void (*fb_FramebufferRenderbuffer)(unsigned, unsigned, unsigned, unsigned);
+static void (*fb_GenRenderbuffers)(int, unsigned *);
+static void (*fb_BindRenderbuffer)(unsigned, unsigned);
+static void (*fb_RenderbufferStorage)(unsigned, unsigned, int, int);
+static unsigned (*fb_CheckFramebufferStatus)(unsigned);
+static void (*fb_BlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned);
+static void (*fb_GenTextures)(int, unsigned *);
+static void (*fb_BindTexture)(unsigned, unsigned);
+static void (*fb_TexImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+static void (*fb_TexParameteri)(unsigned, unsigned, int);
+static void (*fb_GetIntegerv)(unsigned, int *);
+static void (*fb_GetTexLevelParameteriv)(unsigned, int, unsigned, int *);
+static void (*fb_Viewport)(int, int, int, int);
+static void (*fb_Clear)(unsigned);
+static void (*fb_ClearColor)(float, float, float, float);
+static void (*fb_ColorMask)(unsigned char, unsigned char, unsigned char, unsigned char);
+static void (*fb_GetBooleanv)(unsigned, unsigned char *);
+static unsigned char (*fb_IsEnabled)(unsigned);
+static void (*fb_Enable)(unsigned);
+static void (*fb_Disable)(unsigned);
 
-static void resolve_scale_gl(void)
+/* Last clear colour the game asked for, restored after the present pass. */
+static float game_clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+/* Create (or resize) a framebuffer with an RGBA8 colour buffer and, given a
+ * depth renderbuffer, a depth/stencil one. Returns 0 if incomplete. */
+static unsigned fb_target(unsigned fb, unsigned *colour, unsigned *depth, int w, int h)
 {
-    if (real_glClear)
+    if (!fb) fb_GenFramebuffers(1, &fb);
+    fb_BindFramebuffer(FB_FRAMEBUFFER, fb);
+    if (!*colour) fb_GenRenderbuffers(1, colour);
+    fb_BindRenderbuffer(FB_RENDERBUFFER, *colour);
+    fb_RenderbufferStorage(FB_RENDERBUFFER, 0x8058 /* RGBA8 */, w, h);
+    fb_FramebufferRenderbuffer(FB_FRAMEBUFFER, FB_COLOR_ATTACHMENT0, FB_RENDERBUFFER, *colour);
+    if (depth)
     {
+        if (!*depth) fb_GenRenderbuffers(1, depth);
+        fb_BindRenderbuffer(FB_RENDERBUFFER, *depth);
+        fb_RenderbufferStorage(FB_RENDERBUFFER, 0x88F0 /* DEPTH24_STENCIL8 */, w, h);
+        fb_FramebufferRenderbuffer(FB_FRAMEBUFFER, FB_DEPTH_STENCIL, FB_RENDERBUFFER, *depth);
+    }
+    return fb_CheckFramebufferStatus(FB_FRAMEBUFFER) == FB_COMPLETE ? fb : 0;
+}
+
+static void fb_init(void)
+{
+#define FBP(v, n) (v = (__typeof__(v))SDL_GL_GetProcAddress(n))
+    if (!FBP(fb_GenFramebuffers, "glGenFramebuffers") || !FBP(fb_BindFramebuffer, "glBindFramebuffer") ||
+        !FBP(fb_FramebufferTexture2D, "glFramebufferTexture2D") ||
+        !FBP(fb_FramebufferRenderbuffer, "glFramebufferRenderbuffer") ||
+        !FBP(fb_GenRenderbuffers, "glGenRenderbuffers") || !FBP(fb_BindRenderbuffer, "glBindRenderbuffer") ||
+        !FBP(fb_RenderbufferStorage, "glRenderbufferStorage") ||
+        !FBP(fb_CheckFramebufferStatus, "glCheckFramebufferStatus") ||
+        !FBP(fb_BlitFramebuffer, "glBlitFramebuffer") || !FBP(fb_GenTextures, "glGenTextures") ||
+        !FBP(fb_BindTexture, "glBindTexture") || !FBP(fb_TexImage2D, "glTexImage2D") ||
+        !FBP(fb_TexParameteri, "glTexParameteri") || !FBP(fb_GetIntegerv, "glGetIntegerv") ||
+        !FBP(fb_GetTexLevelParameteriv, "glGetTexLevelParameteriv") || !FBP(fb_Viewport, "glViewport") ||
+        !FBP(fb_Clear, "glClear") || !FBP(fb_ClearColor, "glClearColor") || !FBP(fb_ColorMask, "glColorMask") ||
+        !FBP(fb_GetBooleanv, "glGetBooleanv") || !FBP(fb_IsEnabled, "glIsEnabled") ||
+        !FBP(fb_Enable, "glEnable") || !FBP(fb_Disable, "glDisable"))
+    {
+        fprintf(stderr, "[graphics] no framebuffer objects, presenting from the back buffer\n");
+        return;
+    }
+#undef FBP
+    fb_GenFramebuffers(1, &fb_copy);
+    fb_resize();
+}
+
+/* (Re)size the off-screen frame to the current render size. */
+static void fb_resize(void)
+{
+    if (!fb_copy) return;
+
+    const gaelco_config_t *cfg = config_get();
+    int max_rb = 0;
+    fb_GetIntegerv(0x84E8 /* MAX_RENDERBUFFER_SIZE */, &max_rb);
+    fb_GetIntegerv(0x0D33 /* MAX_TEXTURE_SIZE */, &fb_max_tex);
+
+    int cx, cy, cw, ch;
+    graphics_content_rect(&cx, &cy, &cw, &ch);
+    /* auto: the smallest whole multiple that covers the output */
+    render_scale = cfg->render_scale ? cfg->render_scale : (ch + render_height - 1) / render_height;
+    while (render_scale > 1 && (render_width * render_scale > max_rb || render_height * render_scale > max_rb))
+        render_scale--;
+    if (render_scale < 1) render_scale = 1;
+
+    fb_w = render_width * render_scale;
+    fb_h = render_height * render_scale;
+    unsigned fb = fb_target(fb_id, &fb_colour_rb, &fb_depth_rb, fb_w, fb_h);
+    if (!fb)
+    {
+        fb_BindFramebuffer(FB_FRAMEBUFFER, 0);
+        fb_id = 0;
+        render_scale = 1;
+        fprintf(stderr, "[graphics] off-screen frame incomplete, presenting from the back buffer\n");
+        return;
+    }
+    fb_id = fb;
+    if (fb_small) fb_small = fb_target(fb_small, &fb_small_rb, NULL, render_width, render_height);
+    fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
+    fb_Viewport(0, 0, fb_w, fb_h);
+    game_viewport[2] = render_width;
+    game_viewport[3] = render_height;
+    fb_Clear(0x4000 | 0x0100 | 0x0400);
+    fprintf(stderr, "[graphics] off-screen frame %dx%d (render scale %d)\n", fb_w, fb_h, render_scale);
+}
+
+/* Blit the finished frame into the window. */
+static int fb_present(void)
+{
+    if (!fb_id) return 0;
+
+    int cx, cy, cw, ch;
+    unsigned char mask[4];
+    unsigned char scissor = fb_IsEnabled(0x0C11 /* SCISSOR_TEST */);
+    graphics_content_rect(&cx, &cy, &cw, &ch);
+    fb_GetBooleanv(0x0C23 /* COLOR_WRITEMASK */, mask);
+    if (scissor) fb_Disable(0x0C11);
+    fb_ColorMask(1, 1, 1, 1);
+
+    fb_BindFramebuffer(FB_READ_FRAMEBUFFER, fb_id);
+    fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, 0);
+    fb_ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    fb_Clear(0x4000 /* COLOR_BUFFER_BIT */);
+    int exact = cw % fb_w == 0 && ch % fb_h == 0;
+    fb_BlitFramebuffer(0, 0, fb_w, fb_h, cx, cy, cx + cw, cy + ch, 0x4000,
+        exact ? 0x2600 /* NEAREST */ : 0x2601 /* LINEAR */);
+    fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
+
+    fb_ClearColor(game_clear_color[0], game_clear_color[1], game_clear_color[2], game_clear_color[3]);
+    fb_ColorMask(mask[0], mask[1], mask[2], mask[3]);
+    if (scissor) fb_Enable(0x0C11);
+    return 1;
+}
+
+/* Grow a texture the game copies frames into to the scaled size, so the copy
+ * keeps the resolution. Only plain colour formats, which can be blitted to. */
+static int fb_grow(unsigned target, unsigned tex)
+{
+    for (int i = 0; i < fb_ngrown; i++)
+        if (fb_grown[i] == tex) return 1;
+    if (fb_ngrown == (int)(sizeof(fb_grown) / sizeof(fb_grown[0]))) return 0;
+
+    int w = 0, h = 0, fmt = 0;
+    fb_GetTexLevelParameteriv(target, 0, 0x1000 /* WIDTH */, &w);
+    fb_GetTexLevelParameteriv(target, 0, 0x1001 /* HEIGHT */, &h);
+    fb_GetTexLevelParameteriv(target, 0, 0x1003 /* INTERNAL_FORMAT */, &fmt);
+    if (w <= 0 || h <= 0 || w * render_scale > fb_max_tex || h * render_scale > fb_max_tex) return 0;
+    if (fmt != 3 && fmt != 4 && fmt != 0x1907 && fmt != 0x1908 && fmt != 0x8051 && fmt != 0x8058) return 0;
+
+    int cube = target != 0x0DE1;
+    for (unsigned face = cube ? 0x8515 : target; face <= (cube ? 0x851Au : target); face++)
+        fb_TexImage2D(face, 0, fmt, w * render_scale, h * render_scale, 0, 0x1908, 0x1401, NULL);
+    /* the smaller mip levels no longer match */
+    fb_TexParameteri(cube ? 0x8513 : 0x0DE1, 0x813D /* TEXTURE_MAX_LEVEL */, 0);
+    fb_grown[fb_ngrown++] = tex;
+    return 1;
+}
+
+static void fb_forget(unsigned tex)
+{
+    for (int i = 0; i < fb_ngrown; i++)
+        if (fb_grown[i] == tex) { fb_grown[i] = fb_grown[--fb_ngrown]; return; }
+}
+
+static unsigned fb_bound(unsigned target)
+{
+    int tex = 0;
+    fb_GetIntegerv(target == 0x0DE1 ? 0x8069 /* TEXTURE_BINDING_2D */ : 0x8514 /* TEXTURE_BINDING_CUBE_MAP */, &tex);
+    return (unsigned)tex;
+}
+
+void glCopyTexSubImage2D(unsigned target, int level, int xoff, int yoff, int x, int y, int w, int h)
+{
+    static void (*real)(unsigned, int, int, int, int, int, int, int);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glCopyTexSubImage2D");
+    int s = render_scale;
+    int cube = target >= 0x8515 && target <= 0x851A;
+    if (!fb_id || s == 1 || (target != 0x0DE1 && !cube))
+    {
+        if (real) real(target, level, xoff, yoff, x, y, w, h);
         return;
     }
 
-    real_glClear = (gl_clear_t)dlsym(RTLD_NEXT, "glClear");
-    real_glScissor = (gl_scissor_t)dlsym(RTLD_NEXT, "glScissor");
-    real_glEnable_gl = (gl_cap_t)dlsym(RTLD_NEXT, "glEnable");
-    real_glDisable_gl = (gl_cap_t)dlsym(RTLD_NEXT, "glDisable");
-    real_glViewport = (gl_viewport_t)dlsym(RTLD_NEXT, "glViewport");
-
-    if (!real_glClearColor)
+    unsigned tex = fb_bound(target);
+    if (level == 0 && tex && fb_grow(target, tex))
     {
-        real_glClearColor = (gl_clearcolor_t)dlsym(RTLD_NEXT, "glClearColor");
+        fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fb_copy);
+        fb_FramebufferTexture2D(FB_DRAW_FRAMEBUFFER, FB_COLOR_ATTACHMENT0, target, tex, 0);
+        fb_BlitFramebuffer(x * s, y * s, (x + w) * s, (y + h) * s,
+            xoff * s, yoff * s, (xoff + w) * s, (yoff + h) * s, 0x4000, 0x2600);
+        fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fb_id);
+        return;
     }
+
+    /* Anything else gets a native-size copy, scaled down first. */
+    if (!fb_small && !(fb_small = fb_target(0, &fb_small_rb, NULL, render_width, render_height)))
+    {
+        fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
+        return;
+    }
+    fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fb_small);
+    fb_BlitFramebuffer(x * s, y * s, (x + w) * s, (y + h) * s, x, y, x + w, y + h, 0x4000, 0x2601);
+    fb_BindFramebuffer(FB_READ_FRAMEBUFFER, fb_small);
+    if (real) real(target, level, xoff, yoff, x, y, w, h);
+    fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
 }
 
-/* Last clear colour the game asked for, so we can restore it after
- * painting the letterbox bars black. */
-static float game_clear_color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+void glTexImage2D(unsigned target, int level, int ifmt, int w, int h, int border, unsigned fmt, unsigned type, const void *px)
+{
+    static void (*real)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glTexImage2D");
+    if (fb_ngrown && level == 0 && (target == 0x0DE1 || (target >= 0x8515 && target <= 0x851A)))
+        fb_forget(fb_bound(target));
+    if (real) real(target, level, ifmt, w, h, border, fmt, type, px);
+}
+
+void glDeleteTextures(int n, const unsigned *textures)
+{
+    static void (*real)(int, const unsigned *);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glDeleteTextures");
+    for (int i = 0; fb_ngrown && i < n; i++) fb_forget(textures[i]);
+    if (real) real(n, textures);
+}
+
+/* The game names the window's buffers; with the frame off-screen they are the
+ * FBO's colour attachment. */
+static unsigned fb_buffer(unsigned mode)
+{
+    return fb_id && mode != 0 /* NONE */ ? FB_COLOR_ATTACHMENT0 : mode;
+}
+
+void glDrawBuffer(unsigned mode)
+{
+    static void (*real)(unsigned);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glDrawBuffer");
+    if (real) real(fb_buffer(mode));
+}
+
+void glReadBuffer(unsigned mode)
+{
+    static void (*real)(unsigned);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glReadBuffer");
+    if (real) real(fb_buffer(mode));
+}
+
+void glDrawPixels(int w, int h, unsigned fmt, unsigned type, const void *px)
+{
+    static void (*real)(int, int, unsigned, unsigned, const void *);
+    static void (*zoom)(float, float);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glDrawPixels");
+    if (!zoom) zoom = (__typeof__(zoom))dlsym(RTLD_NEXT, "glPixelZoom");
+    int s = fb_id ? render_scale : 1;
+    if (s > 1 && zoom) zoom((float)s, (float)s);
+    if (real) real(w, h, fmt, type, px);
+    if (s > 1 && zoom) zoom(1.0f, 1.0f);
+}
 
 void glClearColor(float r, float g, float b, float a)
 {
-    resolve_scale_gl();
-
+    static void (*real)(float, float, float, float);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glClearColor");
     game_clear_color[0] = r;
     game_clear_color[1] = g;
     game_clear_color[2] = b;
     game_clear_color[3] = a;
-
-    if (real_glClearColor)
-    {
-        real_glClearColor(r, g, b, a);
-    }
-}
-
-void glClear(unsigned int mask)
-{
-    resolve_scale_gl();
-    if (real_glClear) real_glClear(mask);
+    if (real) real(r, g, b, a);
 }
 
 void glViewport(int x, int y, int width, int height)
 {
-    resolve_scale_gl();
-    if (real_glViewport) real_glViewport(x, y, width, height);
+    static void (*real)(int, int, int, int);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glViewport");
+    int s = fb_id ? render_scale : 1;
+    game_viewport[0] = x;
+    game_viewport[1] = y;
+    game_viewport[2] = width;
+    game_viewport[3] = height;
+    if (real) real(x * s, y * s, width * s, height * s);
+}
+
+/* Report the game's own viewport back to it, not the scaled one. */
+void glGetIntegerv(unsigned pname, int *v)
+{
+    static void (*real)(unsigned, int *);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetIntegerv");
+    if (pname == 0x0BA2 /* VIEWPORT */ && fb_id && render_scale > 1)
+        for (int i = 0; i < 4; i++) v[i] = game_viewport[i];
+    else if (real)
+        real(pname, v);
+}
+
+void glGetFloatv(unsigned pname, float *v)
+{
+    static void (*real)(unsigned, float *);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetFloatv");
+    if (pname == 0x0BA2 && fb_id && render_scale > 1)
+        for (int i = 0; i < 4; i++) v[i] = (float)game_viewport[i];
+    else if (real)
+        real(pname, v);
+}
+
+void glGetDoublev(unsigned pname, double *v)
+{
+    static void (*real)(unsigned, double *);
+    if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetDoublev");
+    if (pname == 0x0BA2 && fb_id && render_scale > 1)
+        for (int i = 0; i < 4; i++) v[i] = (double)game_viewport[i];
+    else if (real)
+        real(pname, v);
 }
 
 
