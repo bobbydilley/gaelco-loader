@@ -20,10 +20,21 @@
  *     keep_aspect = 1
  *     integer_scale = 0
  *     render_scale = 1
+ *     filter = bilinear
  *
  *     [controls]
  *     force_feedback = 100
  */
+
+/* How the finished frame is scaled to the screen. */
+enum
+{
+    FILTER_BILINEAR,
+    FILTER_NEAREST,
+    FILTER_SHARP,  /* sharp bilinear: whole-pixel scale, blended edges */
+    FILTER_FSR,    /* AMD FidelityFX Super Resolution 1 (EASU + RCAS) */
+    FILTER_CRT,    /* scanlines and an aperture grille */
+};
 
 typedef struct
 {
@@ -35,6 +46,11 @@ typedef struct
     int keep_aspect;   /* 1 = letterbox to preserve aspect, 0 = stretch   */
     int integer_scale; /* 1 = snap the letterbox scale to whole integers  */
     int render_scale;  /* internal resolution multiplier, 0 = fit output   */
+    int filter;        /* FILTER_*                                         */
+    int crt_scanline;  /* crt filter strengths in %                        */
+    int crt_mask;
+    int crt_glow;
+    int crt_curvature;
     int force_feedback; /* motor/vibration strength in %, 0 = off          */
 } gaelco_config_t;
 
