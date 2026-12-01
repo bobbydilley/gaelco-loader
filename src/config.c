@@ -25,6 +25,7 @@ static gaelco_config_t cfg = {
     .integer_scale = 0,
     .render_scale = 1,
     .filter = FILTER_BILINEAR,
+    .widescreen_hud = 1,
     .crt_scanline = 40,
     .crt_mask = 30,
     .crt_glow = 20,
@@ -102,6 +103,17 @@ static void apply_kv(const char *key, const char *val)
     else if (!strcasecmp(key, "render_scale"))
     {
         cfg.render_scale = strcasecmp(val, "auto") ? atoi(val) : 0;
+    }
+    else if (!strcasecmp(key, "aspect_ratio"))
+    {
+        int w = 0, h = 0;
+        if (!strcasecmp(val, "auto")) cfg.aspect = -1.0;
+        else if (sscanf(val, "%d:%d", &w, &h) == 2 && w > 0 && h > 0) cfg.aspect = (double)w / h;
+        else cfg.aspect = 0.0;
+    }
+    else if (!strcasecmp(key, "widescreen_hud"))
+    {
+        cfg.widescreen_hud = !strcasecmp(val, "edges");
     }
     else if (!strcasecmp(key, "filter"))
     {
@@ -270,10 +282,10 @@ void config_load(void)
     }
 
     fprintf(stderr,
-        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d filter=%d\n",
+        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d filter=%d aspect=%.3f\n",
         cfg.fullscreen, cfg.width, cfg.height,
         cfg.render_width, cfg.render_height,
-        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale, cfg.filter);
+        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale, cfg.filter, cfg.aspect);
 }
 
 const gaelco_config_t *config_get(void)
