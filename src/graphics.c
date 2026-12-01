@@ -29,8 +29,9 @@
  *      offload); turn the game's classic glX{ChooseVisual,CreateContext,
  *      MakeCurrent,SwapBuffers} calls into thin wrappers over SDL's.
  *   3. Draw the game off-screen, optionally at a multiple of its fixed
- *      resolution, and scale each frame to the window / fullscreen size
- *      from gaelco.ini, letterboxing to keep the 4:3 aspect.
+ *      resolution and widened to another aspect ratio, and scale each frame
+ *      to the window / fullscreen size from gaelco.ini, letterboxing to keep
+ *      the aspect.
  *   4. Stub the two XFree86-VidMode gamma-ramp calls.
  *
  * There is deliberately NO emulation of NVIDIA-only GL extensions
@@ -70,6 +71,7 @@ static void nv_detect(void)
 static void fb_init(void);
 static void fb_resize(void);
 static int fb_present(void);
+static void ws_next_frame(void);
 
 SDL_GLContext sdl_gl_context = NULL;
 Display *sdl_display = NULL;
@@ -99,6 +101,28 @@ static double letterbox_scale_y = 1.0;
 int graphics_scaling_active = 0;
 int graphics_present_scale_active = 0;
 
+/* Widescreen: game pixels added to each side of the frame, which the 3D view
+ * widens into. Needs the off-screen frame. */
+static int ws_off = 0, ws_unavailable = 0, ws_full = 1;
+
+static void ws_compute(void)
+{
+    const gaelco_config_t *cfg = config_get();
+    double aspect = cfg->aspect;
+    int follow = !cfg->fullscreen && cfg->width <= 0 && cfg->height <= 0;
+
+    if (aspect < 0.0)
+        aspect = follow || window_height <= 0 ? 0.0 : (double)window_width / window_height;
+    double width = render_height * aspect;
+    /* round down, so the frame fills the screen's height */
+    ws_off = ws_unavailable || width < render_width + 2 ? 0 : (int)((width - render_width) / 2.0 + 1e-6);
+}
+
+static int frame_width(void)
+{
+    return render_width + 2 * ws_off;
+}
+
 void graphics_recompute_letterbox(void)
 {
     const gaelco_config_t *cfg = config_get();
@@ -113,6 +137,9 @@ void graphics_recompute_letterbox(void)
         render_height = 1;
     }
 
+    ws_compute();
+    int fw = frame_width();
+
     /* "Follow the game" mode: no explicit window size, not fullscreen. The
      * window always tracks the game's render size and nothing is scaled.
      * Forced here (rather than derived from an SDL size read-back) so a
@@ -120,11 +147,11 @@ void graphics_recompute_letterbox(void)
      * multi-pass renderer does not survive the viewport/scissor remap. */
     if (!cfg->fullscreen && cfg->width <= 0 && cfg->height <= 0)
     {
-        window_width = render_width;
+        window_width = fw;
         window_height = render_height;
         letterbox_x = 0;
         letterbox_y = 0;
-        letterbox_w = render_width;
+        letterbox_w = fw;
         letterbox_h = render_height;
         letterbox_scale_x = 1.0;
         letterbox_scale_y = 1.0;
@@ -138,7 +165,7 @@ void graphics_recompute_letterbox(void)
 
     if (cfg->keep_aspect)
     {
-        double s = (double)window_width / render_width;
+        double s = (double)window_width / fw;
         double sy = (double)window_height / render_height;
 
         if (sy < s)
@@ -158,12 +185,12 @@ void graphics_recompute_letterbox(void)
 
         letterbox_scale_x = s;
         letterbox_scale_y = s;
-        letterbox_w = (int)(render_width * s + 0.5);
+        letterbox_w = (int)(fw * s + 0.5);
         letterbox_h = (int)(render_height * s + 0.5);
     }
     else
     {
-        letterbox_scale_x = (double)window_width / render_width;
+        letterbox_scale_x = (double)window_width / fw;
         letterbox_scale_y = (double)window_height / render_height;
         letterbox_w = window_width;
         letterbox_h = window_height;
@@ -189,7 +216,7 @@ void graphics_recompute_letterbox(void)
      * the window at swap time (graphics_present_scale). */
     graphics_present_scale_active =
         letterbox_x != 0 || letterbox_y != 0 ||
-        letterbox_w != render_width || letterbox_h != render_height;
+        letterbox_w != fw || letterbox_h != render_height;
     graphics_scaling_active = 0;
 
     fprintf(stderr,
@@ -203,7 +230,7 @@ void graphics_map_point(int x, int y, int *out_x, int *out_y)
 {
     if (out_x)
     {
-        *out_x = letterbox_x + (int)(x * letterbox_scale_x + 0.5);
+        *out_x = letterbox_x + (int)((x + ws_off) * letterbox_scale_x + 0.5);
     }
 
     if (out_y)
@@ -618,7 +645,8 @@ Window XCreateWindow(Display *display, Window parent, int x, int y, unsigned int
             /* Physically resize the drawable to the render size, then pump
              * events until SDL reports it (bounded wait) so the very first
              * frame already has a correctly-sized framebuffer. */
-            SDL_SetWindowSize(sdl_window, render_width, render_height);
+            ws_compute();
+            SDL_SetWindowSize(sdl_window, frame_width(), render_height);
 
             for (int i = 0; i < 100; i++)
             {
@@ -626,7 +654,7 @@ Window XCreateWindow(Display *display, Window parent, int x, int y, unsigned int
                 SDL_PumpEvents();
                 SDL_GL_GetDrawableSize(sdl_window, &dw, &dh);
 
-                if (dw == render_width && dh == render_height)
+                if (dw == frame_width() && dh == render_height)
                 {
                     break;
                 }
@@ -996,6 +1024,7 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
     if (sdl_window)
     {
         if (!fb_present()) graphics_present_scale();
+        ws_next_frame();
         SDL_GL_SwapWindow(sdl_window);
         return;
     }
@@ -1232,6 +1261,8 @@ static void fb_init(void)
         !FBP(fb_Enable, "glEnable") || !FBP(fb_Disable, "glDisable"))
     {
         fprintf(stderr, "[graphics] no framebuffer objects, presenting from the back buffer\n");
+        ws_unavailable = 1;
+        graphics_recompute_letterbox();
         return;
     }
 #undef FBP
@@ -1253,11 +1284,11 @@ static void fb_resize(void)
     graphics_content_rect(&cx, &cy, &cw, &ch);
     /* auto: the smallest whole multiple that covers the output */
     render_scale = cfg->render_scale ? cfg->render_scale : (ch + render_height - 1) / render_height;
-    while (render_scale > 1 && (render_width * render_scale > max_rb || render_height * render_scale > max_rb))
+    while (render_scale > 1 && (frame_width() * render_scale > max_rb || render_height * render_scale > max_rb))
         render_scale--;
     if (render_scale < 1) render_scale = 1;
 
-    fb_w = render_width * render_scale;
+    fb_w = frame_width() * render_scale;
     fb_h = render_height * render_scale;
     unsigned fb = fb_target(fb_id, &fb_colour_tex, &fb_depth_rb, fb_w, fb_h, 1);
     if (!fb)
@@ -1266,6 +1297,8 @@ static void fb_resize(void)
         fb_id = 0;
         render_scale = 1;
         fprintf(stderr, "[graphics] off-screen frame incomplete, presenting from the back buffer\n");
+        ws_unavailable = 1;
+        graphics_recompute_letterbox();
         return;
     }
     fb_id = fb;
@@ -1275,7 +1308,9 @@ static void fb_resize(void)
     game_viewport[2] = render_width;
     game_viewport[3] = render_height;
     fb_Clear(0x4000 | 0x0100 | 0x0400);
-    fprintf(stderr, "[graphics] off-screen frame %dx%d (render scale %d)\n", fb_w, fb_h, render_scale);
+    ws_full = 1;
+    fprintf(stderr, "[graphics] off-screen frame %dx%d (render scale %d%s)\n", fb_w, fb_h, render_scale,
+        ws_off ? ", widescreen" : "");
 }
 
 /* ===================================================================== *
@@ -1698,9 +1733,10 @@ void glCopyTexSubImage2D(unsigned target, int level, int xoff, int yoff, int x, 
     int cube = target >= 0x8515 && target <= 0x851A;
     if (!fb_id || s == 1 || (target != 0x0DE1 && !cube))
     {
-        if (real) real(target, level, xoff, yoff, x, y, w, h);
+        if (real) real(target, level, xoff, yoff, fb_id ? x + ws_off : x, y, w, h);
         return;
     }
+    x += ws_off;
 
     unsigned tex = fb_bound(target);
     if (level == 0 && tex && fb_grow(target, tex))
@@ -1720,9 +1756,9 @@ void glCopyTexSubImage2D(unsigned target, int level, int xoff, int yoff, int x, 
         return;
     }
     fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fb_small);
-    fb_BlitFramebuffer(x * s, y * s, (x + w) * s, (y + h) * s, x, y, x + w, y + h, 0x4000, 0x2601);
+    fb_BlitFramebuffer(x * s, y * s, (x + w) * s, (y + h) * s, x - ws_off, y, x - ws_off + w, y + h, 0x4000, 0x2601);
     fb_BindFramebuffer(FB_READ_FRAMEBUFFER, fb_small);
-    if (real) real(target, level, xoff, yoff, x, y, w, h);
+    if (real) real(target, level, xoff, yoff, x - ws_off, y, w, h);
     fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
 }
 
@@ -1770,10 +1806,25 @@ void glDrawPixels(int w, int h, unsigned fmt, unsigned type, const void *px)
     static void (*zoom)(float, float);
     if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glDrawPixels");
     if (!zoom) zoom = (__typeof__(zoom))dlsym(RTLD_NEXT, "glPixelZoom");
+    static void (*getf)(unsigned, float *);
+    static void (*bitmap)(int, int, float, float, float, float, const unsigned char *);
+    if (!getf) getf = (__typeof__(getf))dlsym(RTLD_NEXT, "glGetFloatv");
+    if (!bitmap) bitmap = (__typeof__(bitmap))dlsym(RTLD_NEXT, "glBitmap");
     int s = fb_id ? render_scale : 1;
+    /* In the widened full frame the raster position lands stretched; move it
+     * to where the game's pixel sits in the middle. */
+    float shift = 0.0f;
+    if (fb_id && ws_off && ws_full && getf && bitmap)
+    {
+        float pos[4];
+        getf(0x0B07 /* CURRENT_RASTER_POSITION */, pos);
+        shift = (pos[0] * render_width / fb_w + ws_off) * s - pos[0];
+        bitmap(0, 0, 0.0f, 0.0f, shift, 0.0f, NULL);
+    }
     if (s > 1 && zoom) zoom((float)s, (float)s);
     if (real) real(w, h, fmt, type, px);
     if (s > 1 && zoom) zoom(1.0f, 1.0f);
+    if (shift != 0.0f) bitmap(0, 0, 0.0f, 0.0f, -shift, 0.0f, NULL);
 }
 
 void glClearColor(float r, float g, float b, float a)
@@ -1796,7 +1847,11 @@ void glViewport(int x, int y, int width, int height)
     game_viewport[1] = y;
     game_viewport[2] = width;
     game_viewport[3] = height;
-    if (real) real(x * s, y * s, width * s, height * s);
+    /* The full frame widens; anything smaller keeps its place in the middle. */
+    ws_full = x == 0 && y == 0 && width == render_width && height == render_height;
+    if (!real) return;
+    if (ws_off && ws_full) real(0, 0, fb_w, fb_h);
+    else real((x + (fb_id ? ws_off : 0)) * s, y * s, width * s, height * s);
 }
 
 /* Report the game's own viewport back to it, not the scaled one. */
@@ -1804,7 +1859,7 @@ void glGetIntegerv(unsigned pname, int *v)
 {
     static void (*real)(unsigned, int *);
     if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetIntegerv");
-    if (pname == 0x0BA2 /* VIEWPORT */ && fb_id && render_scale > 1)
+    if (pname == 0x0BA2 /* VIEWPORT */ && fb_id && (render_scale > 1 || ws_off))
         for (int i = 0; i < 4; i++) v[i] = game_viewport[i];
     else if (real)
         real(pname, v);
@@ -1814,7 +1869,7 @@ void glGetFloatv(unsigned pname, float *v)
 {
     static void (*real)(unsigned, float *);
     if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetFloatv");
-    if (pname == 0x0BA2 && fb_id && render_scale > 1)
+    if (pname == 0x0BA2 && fb_id && (render_scale > 1 || ws_off))
         for (int i = 0; i < 4; i++) v[i] = (float)game_viewport[i];
     else if (real)
         real(pname, v);
@@ -1824,7 +1879,7 @@ void glGetDoublev(unsigned pname, double *v)
 {
     static void (*real)(unsigned, double *);
     if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glGetDoublev");
-    if (pname == 0x0BA2 && fb_id && render_scale > 1)
+    if (pname == 0x0BA2 && fb_id && (render_scale > 1 || ws_off))
         for (int i = 0; i < 4; i++) v[i] = (double)game_viewport[i];
     else if (real)
         real(pname, v);
@@ -3244,36 +3299,239 @@ static void vw_range_elements(int count, unsigned type, const void *idx, unsigne
     }
 }
 
+/* Draws into the full frame see a projection narrowed by 4:3 / wide, so the
+ * 3D view widens and 2D overlays keep their shape in the middle. With the
+ * overlays at the edges, a 2D element lying wholly in the left or right third
+ * moves out to that edge. The game's own projection is put back after. */
+static float ws_proj[16];
+
+/* The games draw text a glyph or word at a time, so 2D draws on one line that
+ * touch are gathered into runs and a draw moves with its whole run as last
+ * drawn. Only runs already drawn in the same place move, so text scrolling
+ * across stays where the game puts it; runs outlive a second unseen, so
+ * blinking text keeps its side. */
+typedef struct { float x0, x1, y0, y1; } ws_box;
+typedef struct { ws_box last, now; int has_last, seen, unseen, moving; } ws_run;
+static ws_run ws_runs[256];
+static int ws_nruns;
+
+static int ws_joins(const ws_box *r, const ws_box *b)
+{
+    float overlap = fminf(r->y1, b->y1) - fmaxf(r->y0, b->y0);
+    float gap = fminf(r->y1 - r->y0, b->y1 - b->y0);
+    return overlap > 0.5f * gap && b->x0 <= r->x1 + gap && b->x1 >= r->x0 - gap;
+}
+
+static void ws_grow(ws_box *r, const ws_box *b)
+{
+    r->x0 = fminf(r->x0, b->x0);
+    r->x1 = fmaxf(r->x1, b->x1);
+    r->y0 = fminf(r->y0, b->y0);
+    r->y1 = fmaxf(r->y1, b->y1);
+}
+
+/* Add a draw to its run and return the run's extent, this frame and last
+ * (the whole width when the run is new or sliding). */
+static ws_box ws_add_run(ws_box b)
+{
+    ws_run *r = NULL;
+    for (int i = 0; i < ws_nruns && !r; i++)
+        if ((ws_runs[i].seen && ws_joins(&ws_runs[i].now, &b)) ||
+            (ws_runs[i].has_last && ws_joins(&ws_runs[i].last, &b)))
+            r = &ws_runs[i];
+    if (!r)
+    {
+        if (ws_nruns == 256) return b;
+        r = &ws_runs[ws_nruns++];
+        memset(r, 0, sizeof *r);
+    }
+    if (r->seen) ws_grow(&r->now, &b);
+    else r->now = b;
+    r->seen = 1;
+    ws_box e = r->now;
+    if (r->has_last) ws_grow(&e, &r->last);
+    if (!r->has_last || r->moving) e.x0 = -1.0f, e.x1 = 1.0f;
+    return e;
+}
+
+static void ws_next_frame(void)
+{
+    int n = 0;
+    for (int i = 0; i < ws_nruns; i++)
+    {
+        ws_run *r = &ws_runs[i];
+        if (r->seen)
+        {
+            float d0 = r->now.x0 - r->last.x0, d1 = r->now.x1 - r->last.x1;
+            r->moving = r->has_last && d0 * d1 > 0.0f && fabsf(d0) > 0.004f && fabsf(d1) > 0.004f;
+            r->last = r->now;
+            r->has_last = 1;
+            r->unseen = 0;
+        }
+        else if (++r->unseen > 60) continue;
+        r->seen = 0;
+        ws_runs[n++] = *r;
+    }
+    ws_nruns = n;
+}
+
+static void vw_range_elements(int count, unsigned type, const void *idx, unsigned *lo, unsigned *hi);
+
+/* The vertex range an indexed draw uses, its indices read back from a buffer
+ * object if one is bound. */
+static void ws_index_range(int count, unsigned type, const void *indices, unsigned *lo, unsigned *hi)
+{
+    static void (*geti)(unsigned, int *), (*sub)(unsigned, long, long, void *);
+    static char *copy;
+    static size_t copy_size;
+    if (!geti)
+    {
+        geti = dlsym(RTLD_NEXT, "glGetIntegerv");
+        sub = (__typeof__(sub))SDL_GL_GetProcAddress("glGetBufferSubData");
+    }
+    *lo = 1;
+    *hi = 0;
+    if (count <= 0 || count > 8192) return;
+    int buf = 0;
+    geti(0x8895 /* ELEMENT_ARRAY_BUFFER_BINDING */, &buf);
+    if (buf)
+    {
+        size_t need = (size_t)count * (type == 0x1401 ? 1 : type == 0x1403 ? 2 : 4);
+        if (!sub || (need > copy_size && !(copy = realloc(copy, copy_size = need)))) { copy_size = 0; return; }
+        sub(0x8893 /* ELEMENT_ARRAY_BUFFER */, (long)(size_t)indices, (long)need, copy);
+        indices = copy;
+    }
+    if (indices) vw_range_elements(count, type, indices, lo, hi);
+}
+
+static int ws_side(const float *p, unsigned lo, unsigned hi, int count, unsigned type, const void *indices)
+{
+    static void (*get)(unsigned, float *), (*geti)(unsigned, int *);
+    if (!get)
+    {
+        get = dlsym(RTLD_NEXT, "glGetFloatv");
+        geti = dlsym(RTLD_NEXT, "glGetIntegerv");
+    }
+    /* orthographic only, and vertices the CPU can read */
+    if (p[3] != 0.0f || p[7] != 0.0f || p[11] != 0.0f || p[15] != 1.0f) return 0;
+    if (count) ws_index_range(count, type, indices, &lo, &hi);
+    if (!vw_vtx_on || vw_v.type != 0x1406 || vw_v.size < 2 || hi < lo || hi - lo > 4096) return 0;
+    int stride = vw_v.stride ? vw_v.stride : vw_v.size * 4;
+    const char *base = vw_v.ptr;
+
+    /* Vertices in a buffer object are read back; 2D draws are only a few. */
+    static char *copy;
+    static size_t copy_size;
+    int buf = 0;
+    geti(0x8894 /* ARRAY_BUFFER_BINDING */, &buf);
+    if (buf)
+    {
+        static void (*sub)(unsigned, long, long, void *);
+        if (!sub) sub = (__typeof__(sub))SDL_GL_GetProcAddress("glGetBufferSubData");
+        size_t need = (size_t)(hi - lo) * stride + (size_t)vw_v.size * 4;
+        if (!sub || (need > copy_size && !(copy = realloc(copy, copy_size = need)))) return copy_size = 0, 0;
+        sub(0x8892 /* ARRAY_BUFFER */, (long)(size_t)vw_v.ptr + (long)lo * stride, (long)need, copy);
+        base = copy - (size_t)lo * stride;
+    }
+    else if (!base) return 0;
+
+    float mv[16], lo_x = 1e9f, hi_x = -1e9f, lo_y = 1e9f, hi_y = -1e9f;
+    get(0x0BA6 /* MODELVIEW_MATRIX */, mv);
+    for (unsigned i = lo; i <= hi; i++)
+    {
+        const float *v = (const float *)(base + (size_t)i * stride);
+        float z = vw_v.size > 2 ? v[2] : 0.0f, w = vw_v.size > 3 ? v[3] : 1.0f;
+        float e[4];
+        for (int r = 0; r < 4; r++) e[r] = mv[r] * v[0] + mv[4 + r] * v[1] + mv[8 + r] * z + mv[12 + r] * w;
+        float x = p[0] * e[0] + p[4] * e[1] + p[8] * e[2] + p[12] * e[3];
+        float y = p[1] * e[0] + p[5] * e[1] + p[9] * e[2] + p[13] * e[3];
+        lo_x = fminf(lo_x, x);
+        hi_x = fmaxf(hi_x, x);
+        lo_y = fminf(lo_y, y);
+        hi_y = fmaxf(hi_y, y);
+    }
+    /* backgrounds span the middle; keep them out of the runs */
+    if (hi_x - lo_x > 1.0f && hi_y - lo_y > 0.5f) return 0;
+    ws_box run = ws_add_run((ws_box){lo_x, hi_x, lo_y, hi_y});
+    lo_x = run.x0;
+    hi_x = run.x1;
+    return hi_x < -1.0f / 3.0f ? -1 : lo_x > 1.0f / 3.0f ? 1 : 0;
+}
+
+static int ws_begin(unsigned lo, unsigned hi, int count, unsigned type, const void *indices)
+{
+    if (!ws_off || !ws_full || !fb_id) return 0;
+    static void (*get)(unsigned, float *), (*load)(const float *), (*mode)(unsigned), (*geti)(unsigned, int *);
+    if (!get)
+    {
+        get = dlsym(RTLD_NEXT, "glGetFloatv");
+        load = dlsym(RTLD_NEXT, "glLoadMatrixf");
+        mode = dlsym(RTLD_NEXT, "glMatrixMode");
+        geti = dlsym(RTLD_NEXT, "glGetIntegerv");
+    }
+    int cur = 0x1700;
+    float p[16], sx = (float)render_width / frame_width();
+    geti(0x0BA0 /* MATRIX_MODE */, &cur);
+    get(0x0BA7 /* PROJECTION_MATRIX */, ws_proj);
+    memcpy(p, ws_proj, sizeof p);
+    int side = config_get()->widescreen_hud ? ws_side(p, lo, hi, count, type, indices) : 0;
+    for (int c = 0; c < 4; c++) p[c * 4] = p[c * 4] * sx + side * (1.0f - sx) * p[c * 4 + 3];
+    mode(0x1701 /* PROJECTION */);
+    load(p);
+    mode((unsigned)cur);
+    return cur;
+}
+
+static void ws_end(int cur)
+{
+    if (!cur) return;
+    static void (*load)(const float *), (*mode)(unsigned);
+    if (!load)
+    {
+        load = dlsym(RTLD_NEXT, "glLoadMatrixf");
+        mode = dlsym(RTLD_NEXT, "glMatrixMode");
+    }
+    mode(0x1701);
+    load(ws_proj);
+    mode((unsigned)cur);
+}
+
 /* A projection with a negative determinant (e.g. the games' mirrored -x race
  * projection) reverses the window-space winding, so back-face culling discards
  * the geometry. Pick the effective front face from the live matrix each draw. */
 void glDrawRangeElements(unsigned mode, unsigned start, unsigned end, int count, unsigned type, const void *indices)
 {
+    int ws = ws_begin(start, end, 0, 0, NULL);
     rc_bind();
     if (vw_on) vw_begin(start, end);
     static void (*real)(unsigned,unsigned,unsigned,int,unsigned,const void*) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glDrawRangeElements");
     if (real) real(mode, start, end, count, type, indices);
     vw_end();
+    ws_end(ws);
 }
 /* Bind the translated shader around draws issued while combiners are on. */
 void glDrawArrays(unsigned mode, int first, int count)
 {
+    int ws = count > 0 ? ws_begin((unsigned)first, (unsigned)(first + count - 1), 0, 0, NULL) : 0;
     rc_bind();
     if (vw_on && count > 0) vw_begin((unsigned)first, (unsigned)(first + count - 1));
     static void (*real)(unsigned, int, int) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glDrawArrays");
     if (real) real(mode, first, count);
     vw_end();
+    ws_end(ws);
 }
 void glDrawElements(unsigned mode, int count, unsigned type, const void *indices)
 {
+    int ws = ws_begin(1, 0, count, type, indices);
     rc_bind();
     if (vw_on && count > 0 && indices) { unsigned lo, hi; vw_range_elements(count, type, indices, &lo, &hi); vw_begin(lo, hi); }
     static void (*real)(unsigned, int, unsigned, const void *) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glDrawElements");
     if (real) real(mode, count, type, indices);
     vw_end();
+    ws_end(ws);
 }
 
 

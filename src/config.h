@@ -21,6 +21,8 @@
  *     integer_scale = 0
  *     render_scale = 1
  *     filter = bilinear
+ *     aspect_ratio = 16:9
+ *     widescreen_hud = edges
  *
  *     [controls]
  *     force_feedback = 100
@@ -47,6 +49,8 @@ typedef struct
     int integer_scale; /* 1 = snap the letterbox scale to whole integers  */
     int render_scale;  /* internal resolution multiplier, 0 = fit output   */
     int filter;        /* FILTER_*                                         */
+    double aspect;     /* frame aspect: 0 = the game's own, -1 = the screen's */
+    int widescreen_hud; /* 1 = move edge overlays out to the wider frame   */
     int crt_scanline;  /* crt filter strengths in %                        */
     int crt_mask;
     int crt_glow;
