@@ -1282,8 +1282,10 @@ static void fb_resize(void)
 
     int cx, cy, cw, ch;
     graphics_content_rect(&cx, &cy, &cw, &ch);
-    /* auto: the smallest whole multiple that covers the output */
-    render_scale = cfg->render_scale ? cfg->render_scale : (ch + render_height - 1) / render_height;
+    /* auto: the smallest whole multiple that covers the output, or native for
+     * FSR, which needs a smaller frame to upscale */
+    render_scale = cfg->render_scale ? cfg->render_scale
+                 : cfg->filter == FILTER_FSR ? 1 : (ch + render_height - 1) / render_height;
     while (render_scale > 1 && (frame_width() * render_scale > max_rb || render_height * render_scale > max_rb))
         render_scale--;
     if (render_scale < 1) render_scale = 1;
