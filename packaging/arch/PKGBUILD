@@ -1,0 +1,75 @@
+# Maintainer: Daniel Martin <dmanlfc at gmail dot com>
+
+pkgname=gaelco-loader-git
+pkgver=r27.2c0ae56
+pkgrel=1
+pkgdesc='Runs the PC-based Gaelco arcade games (Tokyo Cop, Ring Riders, Championship Tuning Race) on Linux'
+arch=('x86_64')
+url='https://github.com/bobbydilley/gaelco-loader'
+license=('CC-BY-NC-SA-4.0')
+# The loader's own libraries, then the ones the games link against
+depends=('lib32-gcc-libs' 'lib32-glibc' 'lib32-libx11' 'lib32-libxxf86vm' 'lib32-sdl2' 'lib32-zlib' 'lib32-zstd'
+         'lib32-freeglut' 'lib32-glu' 'lib32-libglvnd' 'lib32-libxext' 'lib32-libxi' 'lib32-libxmu' 'lib32-opengl-driver')
+makedepends=('cmake' 'git' 'pkgconf')
+provides=('gaelco-loader')
+conflicts=('gaelco-loader')
+# The preload overrides libc and GL functions by symbol name
+options=('!lto')
+_libchdr_commit=72db197125ab29f1ef3bec4066884ec0e10851c8
+source=('git+https://github.com/bobbydilley/gaelco-loader.git'
+        "git+https://github.com/rtissera/libchdr.git#commit=${_libchdr_commit}")
+sha256sums=('SKIP'
+            'SKIP')
+
+pkgver() {
+  cd gaelco-loader
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  # lib32-sdl2 ships no sdl2-config; answer from its pkg-config file
+  printf '#!/bin/sh\nexec pkg-config "$@" sdl2\n' > sdl2-config32
+  chmod +x sdl2-config32
+}
+
+build() {
+  # libchdr is not packaged for 32-bit, so link it in statically
+  export PKG_CONFIG_PATH=/usr/lib32/pkgconfig
+  cmake -S libchdr -B build-libchdr \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="${CFLAGS} -m32" \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DWITH_SYSTEM_ZLIB=ON \
+    -DWITH_SYSTEM_ZSTD=ON \
+    -DCHDR_WANT_TESTS=OFF
+  cmake --build build-libchdr
+
+  # The static build installs no libchdr.pc
+  mkdir -p pkgconfig
+  cat > pkgconfig/libchdr.pc <<EOP
+Name: libchdr
+Description: libchdr (static)
+Version: 0.3.0
+Libs: -L${srcdir}/build-libchdr -lchdr-static $(find "${srcdir}/build-libchdr/deps" -name '*.a' -printf '-L%h -l%f ' | sed 's/-llib\([^ ]*\)\.a/-l\1/g') -L/usr/lib32 -lzstd -lz
+Cflags: -I${srcdir}/libchdr/include/libchdr -I${srcdir}/libchdr/include
+EOP
+  export PKG_CONFIG_PATH="${srcdir}/pkgconfig:/usr/lib32/pkgconfig"
+
+  cmake -S gaelco-loader -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DSDL2_CONFIG="${srcdir}/sdl2-config32"
+  cmake --build build
+}
+
+package() {
+  # The launcher finds gaelco-preload.so next to itself
+  install -Dm755 build/gaelco "${pkgdir}/usr/lib/gaelco-loader/gaelco"
+  install -Dm755 build/gaelco-preload.so "${pkgdir}/usr/lib/gaelco-loader/gaelco-preload.so"
+  install -d "${pkgdir}/usr/bin"
+  ln -s /usr/lib/gaelco-loader/gaelco "${pkgdir}/usr/bin/gaelco-loader"
+
+  install -Dm644 gaelco-loader/gaelco.ini "${pkgdir}/usr/share/doc/gaelco-loader/gaelco.ini"
+  install -Dm644 gaelco-loader/README.md "${pkgdir}/usr/share/doc/gaelco-loader/README.md"
+  install -Dm644 gaelco-loader/LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
