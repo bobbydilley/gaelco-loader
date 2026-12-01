@@ -544,18 +544,18 @@ static int champrace_channel_value(int channel)
     case 2: /* operator keypad / menu-nav scancode, 0 = idle */
         return 0x00;
 
-    case 4: /* steering pot - game stores 0xFF - raw, so 0x80 raw = centre */
+    case 4: /* steering pot - game stores 0xFF - raw, so 0x80 raw = centre; higher raw steers left */
     {
         int off;
-        if (pad_wheel_offset(&off)) return WHEEL_CENTER + off;
+        if (pad_wheel_offset(&off)) return WHEEL_CENTER - off;
     }
         if (virtual_steer_left && !virtual_steer_right)
         {
-            return WHEEL_CENTER - WHEEL_DEFLECT;
+            return WHEEL_CENTER + WHEEL_DEFLECT;
         }
         if (virtual_steer_right && !virtual_steer_left)
         {
-            return WHEEL_CENTER + WHEEL_DEFLECT;
+            return WHEEL_CENTER - WHEEL_DEFLECT;
         }
         return WHEEL_CENTER;
 
