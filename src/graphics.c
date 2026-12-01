@@ -163,7 +163,7 @@ void graphics_recompute_letterbox(void)
         return;
     }
 
-    if (cfg->keep_aspect)
+    if (!cfg->stretch)
     {
         double s = (double)window_width / fw;
         double sy = (double)window_height / render_height;

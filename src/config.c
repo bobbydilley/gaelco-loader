@@ -21,7 +21,7 @@ static gaelco_config_t cfg = {
     .height = 0,
     .render_width = 640,
     .render_height = 480,
-    .keep_aspect = 1,
+    .stretch = 0,
     .integer_scale = 0,
     .render_scale = 1,
     .filter = FILTER_BILINEAR,
@@ -91,11 +91,6 @@ static void apply_kv(const char *key, const char *val)
     {
         cfg.render_height = atoi(val);
     }
-    else if (!strcasecmp(key, "keep_aspect") || !strcasecmp(key, "aspect") ||
-             !strcasecmp(key, "keepaspect"))
-    {
-        cfg.keep_aspect = parse_bool(val, cfg.keep_aspect);
-    }
     else if (!strcasecmp(key, "integer_scale") || !strcasecmp(key, "integerscale"))
     {
         cfg.integer_scale = parse_bool(val, cfg.integer_scale);
@@ -106,10 +101,9 @@ static void apply_kv(const char *key, const char *val)
     }
     else if (!strcasecmp(key, "aspect_ratio"))
     {
-        int w = 0, h = 0;
-        if (!strcasecmp(val, "auto")) cfg.aspect = -1.0;
-        else if (sscanf(val, "%d:%d", &w, &h) == 2 && w > 0 && h > 0) cfg.aspect = (double)w / h;
-        else cfg.aspect = 0.0;
+        /* stretch, 4:3 (the game's own), 16:9 or fit (widened to the screen) */
+        cfg.stretch = !strcasecmp(val, "stretch");
+        cfg.aspect = !strcasecmp(val, "16:9") ? 16.0 / 9.0 : !strcasecmp(val, "fit") ? -1.0 : 0.0;
     }
     else if (!strcasecmp(key, "widescreen_hud"))
     {
@@ -282,10 +276,10 @@ void config_load(void)
     }
 
     fprintf(stderr,
-        "[config] fullscreen=%d output=%dx%d render=%dx%d keep_aspect=%d integer_scale=%d render_scale=%d filter=%d aspect=%.3f\n",
+        "[config] fullscreen=%d output=%dx%d render=%dx%d stretch=%d integer_scale=%d render_scale=%d filter=%d aspect=%.3f\n",
         cfg.fullscreen, cfg.width, cfg.height,
         cfg.render_width, cfg.render_height,
-        cfg.keep_aspect, cfg.integer_scale, cfg.render_scale, cfg.filter, cfg.aspect);
+        cfg.stretch, cfg.integer_scale, cfg.render_scale, cfg.filter, cfg.aspect);
 }
 
 const gaelco_config_t *config_get(void)
