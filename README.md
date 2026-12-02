@@ -45,6 +45,12 @@ other controller rumbles. Set the strength in `gaelco.ini`, 0 to turn it off:
 force_feedback = 100
 ```
 
+## Screenshots
+
+F12 saves a PNG of what is on screen, filters included, to
+`~/Pictures/gaelco-loader`, or to `screenshot_dir` under `[display]` in
+`gaelco.ini`.
+
 ## Building
 
 The loader and the games are 32-bit, so it builds as i386. It needs the i386

@@ -137,6 +137,10 @@ static void apply_kv(const char *key, const char *val)
         int pct = atoi(val);
         cfg.force_feedback = (pct > 1 || !strcmp(val, "0")) ? pct : parse_bool(val, 1) ? 100 : 0;
     }
+    else if (!strcasecmp(key, "screenshot_dir"))
+    {
+        snprintf(cfg.screenshot_dir, sizeof(cfg.screenshot_dir), "%s", val);
+    }
     else
     {
         debug("[config] ignoring unknown key '%s'\n", key);

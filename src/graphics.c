@@ -18,6 +18,7 @@
 
 
 #include "graphics.h"
+#include "screenshot.h"
 #include "utils.h"
 
 /*
@@ -1024,6 +1025,9 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
     if (sdl_window)
     {
         if (!fb_present()) graphics_present_scale();
+        int cx, cy, cw, ch;
+        graphics_content_rect(&cx, &cy, &cw, &ch);
+        screenshot_capture(cx, cy, cw, ch);
         ws_next_frame();
         SDL_GL_SwapWindow(sdl_window);
         return;
