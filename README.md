@@ -26,6 +26,10 @@ what the game writes (high scores, operator settings) in
 `~/.local/share/gaelco-loader/<image name>` - set `GAELCO_SAVE_DIR` to put it
 elsewhere.
 
+On ARM (aarch64), use `GaelcoLoader-aarch64.AppImage` the same way. It runs the
+32-bit loader with a bundled [box64](https://github.com/ptitSeb/box64) and needs
+the host's desktop OpenGL drivers (tested on Qualcomm Adreno with Mesa).
+
 A game already extracted from its image runs as before, by pointing the loader
 at its executable:
 
@@ -85,20 +89,24 @@ Produces `build/gaelco` and `build/gaelco-preload.so`.
 ```
 cmake --build build
 scripts/build-app-image        # -> GaelcoLoader.AppImage
+BOX64=/path/to/aarch64/box64 scripts/build-app-image aarch64   # -> GaelcoLoader-aarch64.AppImage
 ```
+
+The aarch64 one needs a box64 built for aarch64 with `-DBOX32=ON`, and the i386
+libraries box64 does not run natively (freeglut, libXmu, libchdr, ...).
 
 Or fully reproducibly with Docker (no host dependencies):
 
 ```
 docker build --target build -t gaelco-loader-build .
 cid=$(docker create gaelco-loader-build)
-docker cp "$cid:/out/GaelcoLoader.AppImage" .
+docker cp "$cid:/out/." .
 docker rm "$cid"
 ```
 
 ## Releases (CI)
 
-`.github/workflows/release.yml` builds the AppImage in the Docker image on every
+`.github/workflows/release.yml` builds both AppImages in the Docker image on every
 push to `master` and publishes it to a rolling `continuous` prerelease. Pushing a
 `v*` tag (`git tag v1.0.0 && git push origin v1.0.0`) instead cuts a permanent,
 "latest" release with auto-generated notes.

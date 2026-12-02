@@ -30,13 +30,14 @@ jobs:
           cid="$(docker create gaelco-loader-build)"
           mkdir -p out
           docker cp "$cid:/out/GaelcoLoader.AppImage" out/GaelcoLoader-x86_64.AppImage
+          docker cp "$cid:/out/GaelcoLoader-aarch64.AppImage" out/GaelcoLoader-aarch64.AppImage
           docker rm "$cid"
 
       - name: Stage release asset
         run: |
-          ( cd out && sha256sum GaelcoLoader-x86_64.AppImage > GaelcoLoader-x86_64.AppImage.sha256 )
+          ( cd out && for a in x86_64 aarch64; do sha256sum GaelcoLoader-$a.AppImage > GaelcoLoader-$a.AppImage.sha256; done )
           ls -la out
-          file out/GaelcoLoader-x86_64.AppImage
+          file out/*.AppImage
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -61,7 +62,8 @@ jobs:
           body: |
             Rolling build of the latest `master` (${{ github.sha }}).
 
-            Download `GaelcoLoader-x86_64.AppImage`, `chmod +x` it and run.
+            Download `GaelcoLoader-x86_64.AppImage` (or `GaelcoLoader-aarch64.AppImage`
+            for ARM, which bundles box64), `chmod +x` it and run.
           prerelease: true
           make_latest: false
           files: out/*
