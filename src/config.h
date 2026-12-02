@@ -22,6 +22,7 @@
  *     filter = bilinear
  *     aspect_ratio = 16:9
  *     widescreen_hud = edges
+ *     screenshot_dir = /path/to/screenshots
  *
  *     [controls]
  *     force_feedback = 100
@@ -55,6 +56,7 @@ typedef struct
     int crt_glow;
     int crt_curvature;
     int force_feedback; /* motor/vibration strength in %, 0 = off          */
+    char screenshot_dir[512]; /* F12 screenshots, empty = ~/Pictures/gaelco-loader */
 } gaelco_config_t;
 
 /* Parse gaelco.ini. Safe to call repeatedly; only the first call works. */

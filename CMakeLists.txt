@@ -33,6 +33,9 @@ separate_arguments(SDL2_LIBS_LIST UNIX_COMMAND "${SDL2_LIBS}")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CHDR REQUIRED IMPORTED_TARGET libchdr)
 
+# zlib - PNG screenshots
+pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
+
 #
 # gaelco-preload.so
 #
@@ -59,6 +62,7 @@ add_library(gaelco-preload SHARED
     src/vfs.c
     src/ffb.c
     src/glu.c
+    src/screenshot.c
 )
 
 target_include_directories(gaelco-preload PRIVATE
@@ -81,6 +85,7 @@ target_link_options(gaelco-preload PRIVATE
 
 target_link_libraries(gaelco-preload PRIVATE
     PkgConfig::CHDR
+    PkgConfig::ZLIB
     ${SDL2_LIBS_LIST}
     X11
     Xxf86vm

@@ -7,6 +7,7 @@
 #include "controls.h"
 #include "graphics.h"
 #include "ffb.h"
+#include "screenshot.h"
 #include "utils.h"
 
 volatile int virtual_test_button = 0;
@@ -857,6 +858,15 @@ void controls_handle_event(const SDL_Event *event)
     {
         fprintf(stderr, "[controls] Alt+F4 -> exit\n");
         controls_exit();
+    }
+
+    /* F12: save a screenshot of the next frame. */
+    if (event->type == SDL_KEYDOWN &&
+        event->key.keysym.sym == SDLK_F12 &&
+        !event->key.repeat)
+    {
+        screenshot_request();
+        return;
     }
 
     /* -------- Game controller (batocera pad) -------- */
