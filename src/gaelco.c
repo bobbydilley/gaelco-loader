@@ -6,8 +6,8 @@
 #include <limits.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 
 #include "chdfs.h"
 
@@ -60,7 +60,7 @@ static void make_dirs(const char *path)
 }
 
 /* Set the environment for the preload's CHD layer and return an fd of the
- * game binary to fexecve, or -1. */
+ * game binary to exec, or -1. */
 static int chd_prepare(const char *chd_path, char *exe)
 {
     char abs[PATH_MAX], cwd[PATH_MAX] = "", save[PATH_MAX];
@@ -94,7 +94,7 @@ static int chd_prepare(const char *chd_path, char *exe)
     setenv("GAELCO_CWD", cwd, 1);
 
     chdfs_stat st;
-    int fd = chdfs_stat_path(fs, exe, &st) ? -1 : (int)syscall(SYS_memfd_create, strrchr(exe, '/') + 1, 1 /* MFD_CLOEXEC */);
+    int fd = chdfs_stat_path(fs, exe, &st) ? -1 : memfd_create(strrchr(exe, '/') + 1, 0);
     static char buf[1 << 16];
     for (uint64_t off = 0; fd >= 0 && off < st.size;)
     {
@@ -175,9 +175,13 @@ int main(int argc, char **argv)
         if (fd < 0)
             return 1;
 
-        argv[1] = exe;
-        fexecve(fd, &argv[1], environ);
-        perror("fexecve");
+        /* by path, and left open: box64 runs an i386 game in a new process
+         * that opens it again */
+        char fd_path[64];
+        snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", fd);
+        argv[1] = fd_path;
+        execve(fd_path, &argv[1], environ);
+        perror("execve");
         return 1;
     }
 

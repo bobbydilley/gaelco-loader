@@ -582,11 +582,15 @@ Display *XOpenDisplay(const char *display_name)
         controls_start_input_thread();
     }
 
-    debug("[graphics] XOpenDisplay(\"%s\") -> SDL Display %p\n",
-        display_name ? display_name : "(null)",
-        (void *)sdl_display);
+    /* the game gets its own connection: box32 only translates the Display
+     * structs it opened itself, and the game reads its fields directly */
+    Display *display = real_XOpenDisplay ? real_XOpenDisplay(display_name) : NULL;
 
-    return sdl_display;
+    debug("[graphics] XOpenDisplay(\"%s\") -> %p (SDL Display %p)\n",
+        display_name ? display_name : "(null)",
+        (void *)display, (void *)sdl_display);
+
+    return display ? display : sdl_display;
 }
 
 Window XCreateWindow(Display *display, Window parent, int x, int y, unsigned int width, unsigned int height, unsigned int border_width, int depth, unsigned int class, Visual *visual, unsigned long valueMask, XSetWindowAttributes *attributes)
@@ -1047,16 +1051,77 @@ void glXSwapBuffers(Display *dpy, GLXDrawable drawable)
 }
 
 /* ===================================================================== *
- *  glXAllocateMemoryNV - NOT feature emulation, just a working malloc.   *
+ *  glXAllocateMemoryNV - the vertex arena                                *
  *                                                                       *
  *  The games call glXAllocateMemoryNV() once at startup to get a ~24 MB  *
  *  block they keep their vertex/index data in, and abort with "Couldn't  *
  *  allocate Video Memory" if it returns NULL. This legacy AGP-memory     *
  *  entry point returns NULL on Mesa and on NVIDIA under PRIME render     *
- *  offload, so hand back ordinary heap memory - the data is still        *
- *  submitted through plain glVertexPointer / glDrawElements.             *
+ *  offload, so hand back a persistently mapped buffer object instead:    *
+ *  array and index pointers inside it are passed to GL as offsets into   *
+ *  it, so draws read it in place. As client memory, drivers copy it at   *
+ *  every draw - over the whole block when the arrays are far apart in    *
+ *  it, which ran a 32-bit process out of address space on Adreno.        *
+ *  Heap memory is the fallback without buffer storage.                   *
  *  glVertexArrayRangeNV (a pure "this range is fast" hint) is a no-op.   *
  * ===================================================================== */
+
+static unsigned va_buf;
+static char *va_base;
+static size_t va_size;
+static void (*va_BindBuffer)(unsigned, unsigned);
+static void (*va_GetIntegerv)(unsigned, int *);
+
+static void *va_create(size_t size)
+{
+    void (*gen)(int, unsigned *) = SDL_GL_GetProcAddress("glGenBuffers");
+    void (*storage)(unsigned, long, const void *, unsigned) = SDL_GL_GetProcAddress("glBufferStorage");
+    void *(*map)(unsigned, long, long, unsigned) = SDL_GL_GetProcAddress("glMapBufferRange");
+    va_BindBuffer = SDL_GL_GetProcAddress("glBindBuffer");
+    va_GetIntegerv = dlsym(RTLD_NEXT, "glGetIntegerv");
+    if (!SDL_GL_GetCurrentContext() || !gen || !storage || !map || !va_BindBuffer || !va_GetIntegerv) return NULL;
+
+    /* MAP_READ | MAP_WRITE | MAP_PERSISTENT | MAP_COHERENT */
+    const unsigned flags = 0x0001 | 0x0002 | 0x0040 | 0x0080;
+    int bound = 0;
+    va_GetIntegerv(0x8894 /* ARRAY_BUFFER_BINDING */, &bound);
+    gen(1, &va_buf);
+    va_BindBuffer(0x8892 /* ARRAY_BUFFER */, va_buf);
+    storage(0x8892, (long)size, NULL, flags);
+    char *p = map(0x8892, 0, (long)size, flags);
+    va_BindBuffer(0x8892, (unsigned)bound);
+    if (!p)
+    {
+        void (*del)(int, const unsigned *) = SDL_GL_GetProcAddress("glDeleteBuffers");
+        if (del) del(1, &va_buf);
+        va_buf = 0;
+        return NULL;
+    }
+    va_base = p;
+    va_size = size;
+    fprintf(stderr, "[graphics] vertex arena: %zu bytes in buffer object %u\n", size, va_buf);
+    return p;
+}
+
+/* For an array or index pointer: if it is in the arena and no buffer object
+ * of the game's is bound, bind the arena and turn the pointer into an offset.
+ * Returns the target to unbind afterwards with va_unbind, or 0. */
+static unsigned va_begin(unsigned target, const void **ptr)
+{
+    const char *p = *ptr;
+    if (!va_buf || p < va_base || p >= va_base + va_size) return 0;
+    int bound = 0;
+    va_GetIntegerv(target == 0x8892 ? 0x8894 : 0x8895 /* ELEMENT_ARRAY_BUFFER_BINDING */, &bound);
+    if (bound) return 0;
+    va_BindBuffer(target, va_buf);
+    *ptr = (const void *)(size_t)(p - va_base);
+    return target;
+}
+
+static void va_unbind(unsigned target)
+{
+    if (target) va_BindBuffer(target, 0);
+}
 
 void *glXAllocateMemoryNV(int size, float readfreq, float writefreq, float priority)
 {
@@ -1069,11 +1134,26 @@ void *glXAllocateMemoryNV(int size, float readfreq, float writefreq, float prior
         return NULL;
     }
 
-    return malloc((size_t)size);
+    void *p = va_buf ? NULL : va_create((size_t)size);
+    return p ? p : malloc((size_t)size);
 }
 
 void glXFreeMemoryNV(void *pointer)
 {
+    if (va_buf && pointer == va_base)
+    {
+        void (*unmap)(unsigned) = SDL_GL_GetProcAddress("glUnmapBuffer");
+        void (*del)(int, const unsigned *) = SDL_GL_GetProcAddress("glDeleteBuffers");
+        int bound = 0;
+        va_GetIntegerv(0x8894, &bound);
+        va_BindBuffer(0x8892, va_buf);
+        if (unmap) unmap(0x8892);
+        va_BindBuffer(0x8892, (unsigned)bound);
+        if (del) del(1, &va_buf);
+        va_buf = 0;
+        va_base = NULL;
+        return;
+    }
     free(pointer);
 }
 
@@ -1806,6 +1886,37 @@ void glReadBuffer(unsigned mode)
     if (real) real(fb_buffer(mode));
 }
 
+/* The games draw their full-screen pictures (test card, loading screens) as
+ * RGB bytes. They go through a texture and a blit into the off-screen frame:
+ * Adreno's freedreno drew them as a flat colour. */
+static unsigned dp_fb, dp_tex;
+static int dp_w, dp_h;
+
+static int dp_blit(int w, int h, unsigned fmt, unsigned type, const void *px, float x, float y, int s)
+{
+    if (!fb_id || type != 0x1401 /* UNSIGNED_BYTE */ || (fmt != 0x1907 /* RGB */ && fmt != 0x1908 /* RGBA */) || w <= 0 || h <= 0)
+        return 0;
+    if (dp_w != w || dp_h != h)
+    {
+        dp_fb = fb_target(dp_fb, &dp_tex, NULL, w, h, 1);
+        dp_w = dp_fb ? w : 0;
+        dp_h = dp_fb ? h : 0;
+        fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
+        if (!dp_fb) return 0;
+    }
+    int bound = 0;
+    fb_GetIntegerv(0x8069 /* TEXTURE_BINDING_2D */, &bound);
+    fb_BindTexture(0x0DE1, dp_tex);
+    fb_TexImage2D(0x0DE1, 0, 0x8058 /* RGBA8 */, w, h, 0, fmt, type, px);
+    fb_BindTexture(0x0DE1, (unsigned)bound);
+    fb_BindFramebuffer(FB_READ_FRAMEBUFFER, dp_fb);
+    fb_BindFramebuffer(FB_DRAW_FRAMEBUFFER, fb_id);
+    int x0 = (int)(x + 0.5f), y0 = (int)(y + 0.5f);
+    fb_BlitFramebuffer(0, 0, w, h, x0, y0, x0 + w * s, y0 + h * s, 0x4000 /* COLOR_BUFFER_BIT */, 0x2600 /* NEAREST */);
+    fb_BindFramebuffer(FB_FRAMEBUFFER, fb_id);
+    return 1;
+}
+
 void glDrawPixels(int w, int h, unsigned fmt, unsigned type, const void *px)
 {
     static void (*real)(int, int, unsigned, unsigned, const void *);
@@ -1813,24 +1924,29 @@ void glDrawPixels(int w, int h, unsigned fmt, unsigned type, const void *px)
     if (!real) real = (__typeof__(real))dlsym(RTLD_NEXT, "glDrawPixels");
     if (!zoom) zoom = (__typeof__(zoom))dlsym(RTLD_NEXT, "glPixelZoom");
     static void (*getf)(unsigned, float *);
+    static void (*geti)(unsigned, int *);
     static void (*bitmap)(int, int, float, float, float, float, const unsigned char *);
     if (!getf) getf = (__typeof__(getf))dlsym(RTLD_NEXT, "glGetFloatv");
+    if (!geti) geti = (__typeof__(geti))dlsym(RTLD_NEXT, "glGetIntegerv");
     if (!bitmap) bitmap = (__typeof__(bitmap))dlsym(RTLD_NEXT, "glBitmap");
     int s = fb_id ? render_scale : 1;
+    float pos[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    int valid = 1;
+    if (getf) getf(0x0B07 /* CURRENT_RASTER_POSITION */, pos);
+    if (geti) geti(0x0B08 /* CURRENT_RASTER_POSITION_VALID */, &valid);
+    if (!valid) return;
     /* In the widened full frame the raster position lands stretched; move it
      * to where the game's pixel sits in the middle. */
     float shift = 0.0f;
-    if (fb_id && ws_off && ws_full && getf && bitmap)
-    {
-        float pos[4];
-        getf(0x0B07 /* CURRENT_RASTER_POSITION */, pos);
+    if (fb_id && ws_off && ws_full)
         shift = (pos[0] * render_width / fb_w + ws_off) * s - pos[0];
-        bitmap(0, 0, 0.0f, 0.0f, shift, 0.0f, NULL);
-    }
+    if (dp_blit(w, h, fmt, type, px, pos[0] + shift, pos[1], s)) return;
+
+    if (shift != 0.0f && bitmap) bitmap(0, 0, 0.0f, 0.0f, shift, 0.0f, NULL);
     if (s > 1 && zoom) zoom((float)s, (float)s);
     if (real) real(w, h, fmt, type, px);
     if (s > 1 && zoom) zoom(1.0f, 1.0f);
-    if (shift != 0.0f) bitmap(0, 0, 0.0f, 0.0f, -shift, 0.0f, NULL);
+    if (shift != 0.0f && bitmap) bitmap(0, 0, 0.0f, 0.0f, -shift, 0.0f, NULL);
 }
 
 void glClearColor(float r, float g, float b, float a)
@@ -2318,6 +2434,12 @@ static void vp_translate(VPprog *p)
     off += snprintf(g+off, gn-off, "  vec4 r0=vec4(0.),r1=vec4(0.),r2=vec4(0.),r3=vec4(0.),r4=vec4(0.),r5=vec4(0.),r6=vec4(0.),r7=vec4(0.);\n");
     off += snprintf(g+off, gn-off, "  vec4 r8=vec4(0.),r9=vec4(0.),r10=vec4(0.),r11=vec4(0.),r12=vec4(0.),r13=vec4(0.),r14=vec4(0.),r15=vec4(0.);\n");
     off += snprintf(g+off, gn-off, "  vec4 oFog=vec4(0.);\n");
+    /* NV result registers start as (0,0,0,1); unwritten GLSL outputs are undefined */
+    off += snprintf(g+off, gn-off,
+        "  gl_FrontColor=vec4(0.,0.,0.,1.); gl_FrontSecondaryColor=vec4(0.,0.,0.,1.);\n"
+        "  gl_BackColor=vec4(0.,0.,0.,1.); gl_BackSecondaryColor=vec4(0.,0.,0.,1.);\n"
+        "  gl_TexCoord[0]=vec4(0.,0.,0.,1.); gl_TexCoord[1]=vec4(0.,0.,0.,1.);\n"
+        "  gl_TexCoord[2]=vec4(0.,0.,0.,1.); gl_TexCoord[3]=vec4(0.,0.,0.,1.);\n");
     /* Skip the "!!VP1.0" / "!!VP1.1" / "!!VP2.0" header; the first opcode
      * follows it with no separator. */
     const char *s = strstr(p->src, "!!"); s = s ? s + 2 : p->src;
@@ -3067,17 +3189,74 @@ void glGetOcclusionQueryuivNV(unsigned id, unsigned pname, unsigned *params)
 }
 unsigned char glIsOcclusionQueryNV(unsigned id) { NV_FWDR(unsigned char, "glIsOcclusionQueryNV", (unsigned), id); return id != 0; }
 
-/* GL_NV_fence: no GPU synchronisation is needed under this wrapper. */
+/* GL_NV_fence: sync objects, so the game only rewrites arena data the GPU
+ * has finished with. */
 static unsigned nv_fence_next = 1;
+static void **nv_syncs;
+static unsigned nv_nsyncs;
+static void *(*nv_FenceSync)(unsigned, unsigned);
+static unsigned (*nv_ClientWaitSync)(void *, unsigned, unsigned long long);
+static void (*nv_DeleteSync)(void *);
+
+static void **nv_sync(unsigned fence)
+{
+    if (!nv_FenceSync)
+    {
+        nv_FenceSync = SDL_GL_GetProcAddress("glFenceSync");
+        nv_ClientWaitSync = SDL_GL_GetProcAddress("glClientWaitSync");
+        nv_DeleteSync = SDL_GL_GetProcAddress("glDeleteSync");
+    }
+    if (!nv_FenceSync || !nv_ClientWaitSync || !nv_DeleteSync || !fence || fence > 65536) return NULL;
+    if (fence >= nv_nsyncs)
+    {
+        unsigned n = fence + 64;
+        void **p = realloc(nv_syncs, n * sizeof *p);
+        if (!p) return NULL;
+        memset(p + nv_nsyncs, 0, (n - nv_nsyncs) * sizeof *p);
+        nv_syncs = p;
+        nv_nsyncs = n;
+    }
+    return &nv_syncs[fence];
+}
+
+/* Wait for a fence, with a time limit of 0 to only test it. */
+static int nv_wait(unsigned fence, unsigned long long timeout)
+{
+    void **s = nv_sync(fence);
+    if (!s || !*s) return 1;
+    /* SYNC_FLUSH_COMMANDS_BIT; TIMEOUT_EXPIRED, WAIT_FAILED */
+    unsigned r = nv_ClientWaitSync(*s, 0x1, timeout);
+    return r != 0x911B && r != 0x911D;
+}
+
 void glGenFencesNV(int n, unsigned *fences)
 { NV_FWD("glGenFencesNV", (int, unsigned *), n, fences); for (int i = 0; i < n; i++) fences[i] = nv_fence_next++; }
-void glDeleteFencesNV(int n, const unsigned *fences) { NV_FWD("glDeleteFencesNV", (int, const unsigned *), n, fences); }
-void glSetFenceNV(unsigned fence, unsigned condition) { NV_FWD("glSetFenceNV", (unsigned, unsigned), fence, condition); }
-unsigned char glTestFenceNV(unsigned fence) { NV_FWDR(unsigned char, "glTestFenceNV", (unsigned), fence); return 1; }
-void glFinishFenceNV(unsigned fence) { NV_FWD("glFinishFenceNV", (unsigned), fence); }
+void glDeleteFencesNV(int n, const unsigned *fences)
+{
+    NV_FWD("glDeleteFencesNV", (int, const unsigned *), n, fences);
+    for (int i = 0; i < n; i++)
+    {
+        void **s = nv_sync(fences[i]);
+        if (s && *s) { nv_DeleteSync(*s); *s = NULL; }
+    }
+}
+void glSetFenceNV(unsigned fence, unsigned condition)
+{
+    NV_FWD("glSetFenceNV", (unsigned, unsigned), fence, condition);
+    void **s = nv_sync(fence);
+    if (!s) return;
+    if (*s) nv_DeleteSync(*s);
+    *s = nv_FenceSync(0x9117 /* SYNC_GPU_COMMANDS_COMPLETE */, 0);
+}
+unsigned char glTestFenceNV(unsigned fence) { NV_FWDR(unsigned char, "glTestFenceNV", (unsigned), fence); return (unsigned char)nv_wait(fence, 0); }
+void glFinishFenceNV(unsigned fence) { NV_FWD("glFinishFenceNV", (unsigned), fence); nv_wait(fence, ~0ull); }
 unsigned char glIsFenceNV(unsigned fence) { NV_FWDR(unsigned char, "glIsFenceNV", (unsigned), fence); return fence != 0; }
 void glGetFenceivNV(unsigned fence, unsigned pname, int *params)
-{ NV_FWD("glGetFenceivNV", (unsigned, unsigned, int *), fence, pname, params); if (params) *params = 1; }
+{
+    NV_FWD("glGetFenceivNV", (unsigned, unsigned, int *), fence, pname, params);
+    /* FENCE_STATUS_NV is whether it has passed; FENCE_CONDITION_NV the one */
+    if (params) *params = pname == 0x84F3 ? nv_wait(fence, 0) : 0x84F2 /* ALL_COMPLETED_NV */;
+}
 
 /* GL_NV_vertex_program: object-name generation (the program text itself is
  * translated to GLSL elsewhere). */
@@ -3202,12 +3381,24 @@ void glPopMatrix(void)
 void glVertexPointer(int size, unsigned type, int stride, const void *ptr)
 {
     vw_v.size = size; vw_v.type = type; vw_v.stride = stride; vw_v.ptr = ptr;
-    VW_REAL("glVertexPointer", void, (int, unsigned, int, const void *)); real(size, type, stride, ptr);
+    VW_REAL("glVertexPointer", void, (int, unsigned, int, const void *));
+    unsigned va = va_begin(0x8892, &ptr); real(size, type, stride, ptr); va_unbind(va);
 }
 void glNormalPointer(unsigned type, int stride, const void *ptr)
 {
     vw_n.size = 3; vw_n.type = type; vw_n.stride = stride; vw_n.ptr = ptr;
-    VW_REAL("glNormalPointer", void, (unsigned, int, const void *)); real(type, stride, ptr);
+    VW_REAL("glNormalPointer", void, (unsigned, int, const void *));
+    unsigned va = va_begin(0x8892, &ptr); real(type, stride, ptr); va_unbind(va);
+}
+void glColorPointer(int size, unsigned type, int stride, const void *ptr)
+{
+    VW_REAL("glColorPointer", void, (int, unsigned, int, const void *));
+    unsigned va = va_begin(0x8892, &ptr); real(size, type, stride, ptr); va_unbind(va);
+}
+void glTexCoordPointer(int size, unsigned type, int stride, const void *ptr)
+{
+    VW_REAL("glTexCoordPointer", void, (int, unsigned, int, const void *));
+    unsigned va = va_begin(0x8892, &ptr); real(size, type, stride, ptr); va_unbind(va);
 }
 static void vw_client(unsigned cap, int on)
 {
@@ -3234,6 +3425,82 @@ static unsigned vw_cap;
 static int vw_active;
 
 /* Blend vertices lo..hi into eye space and point the arrays at the result. */
+/* The blended vertices go to the GPU through a mapped buffer in two halves:
+ * as client arrays, a driver copies them at every draw, and Tokyo Cop's
+ * characters are about a thousand draws a frame (gigabytes of copies queued
+ * on Adreno). A half is reused once the GPU has finished with it. */
+#define VW_HALF (16u << 20)
+static unsigned vr_buf, vr_half;
+static size_t vr_cur;
+static char *vr_base;
+static void *vr_fence[2];
+static void (*vr_BindBuffer)(unsigned, unsigned);
+static void *(*vr_FenceSync)(unsigned, unsigned);
+static unsigned (*vr_ClientWaitSync)(void *, unsigned, unsigned long long);
+static void (*vr_DeleteSync)(void *);
+
+static int vr_init(void)
+{
+    static int tried;
+    if (vr_buf || tried) return vr_buf != 0;
+    tried = 1;
+    void (*gen)(int, unsigned *) = SDL_GL_GetProcAddress("glGenBuffers");
+    void (*storage)(unsigned, long, const void *, unsigned) = SDL_GL_GetProcAddress("glBufferStorage");
+    void *(*map)(unsigned, long, long, unsigned) = SDL_GL_GetProcAddress("glMapBufferRange");
+    void (*geti)(unsigned, int *) = dlsym(RTLD_NEXT, "glGetIntegerv");
+    vr_BindBuffer = SDL_GL_GetProcAddress("glBindBuffer");
+    vr_FenceSync = SDL_GL_GetProcAddress("glFenceSync");
+    vr_ClientWaitSync = SDL_GL_GetProcAddress("glClientWaitSync");
+    vr_DeleteSync = SDL_GL_GetProcAddress("glDeleteSync");
+    if (!gen || !storage || !map || !geti || !vr_BindBuffer || !vr_FenceSync || !vr_ClientWaitSync || !vr_DeleteSync)
+        return 0;
+    /* MAP_WRITE | MAP_PERSISTENT | MAP_COHERENT */
+    const unsigned flags = 0x0002 | 0x0040 | 0x0080;
+    int bound = 0;
+    geti(0x8894 /* ARRAY_BUFFER_BINDING */, &bound);
+    gen(1, &vr_buf);
+    vr_BindBuffer(0x8892, vr_buf);
+    storage(0x8892, 2L * VW_HALF, NULL, flags);
+    vr_base = map(0x8892, 0, 2L * VW_HALF, flags);
+    vr_BindBuffer(0x8892, (unsigned)bound);
+    if (!vr_base)
+    {
+        void (*del)(int, const unsigned *) = SDL_GL_GetProcAddress("glDeleteBuffers");
+        if (del) del(1, &vr_buf);
+        vr_buf = 0;
+    }
+    return vr_buf != 0;
+}
+
+/* Room for len bytes, at an offset of at least min_off so that the pointer
+ * handed to GL (the offset less the first vertex's) is not negative. */
+static int vr_alloc(size_t len, size_t min_off, size_t *off)
+{
+    for (int tries = 0; tries < 2; tries++)
+    {
+        size_t end = (size_t)(vr_half + 1) * VW_HALF;
+        size_t p = ((vr_cur > min_off ? vr_cur : min_off) + 63) & ~(size_t)63;
+        if (p >= (size_t)vr_half * VW_HALF && p + len <= end)
+        {
+            vr_cur = p + len;
+            *off = p;
+            return 1;
+        }
+        /* this half is full: fence it and move to the other once it is free */
+        if (vr_fence[vr_half]) vr_DeleteSync(vr_fence[vr_half]);
+        vr_fence[vr_half] = vr_FenceSync(0x9117 /* SYNC_GPU_COMMANDS_COMPLETE */, 0);
+        vr_half ^= 1;
+        if (vr_fence[vr_half])
+        {
+            vr_ClientWaitSync(vr_fence[vr_half], 0x1 /* SYNC_FLUSH_COMMANDS_BIT */, ~0ull);
+            vr_DeleteSync(vr_fence[vr_half]);
+            vr_fence[vr_half] = NULL;
+        }
+        vr_cur = (size_t)vr_half * VW_HALF;
+    }
+    return 0;
+}
+
 static void vw_begin(unsigned lo, unsigned hi)
 {
     vw_active = 0;
@@ -3276,8 +3543,25 @@ static void vw_begin(unsigned lo, unsigned hi)
     static void (*mm)(unsigned); static void (*pm)(void); static void (*li)(void);
     if (!vp) { vp = dlsym(RTLD_NEXT, "glVertexPointer"); np_ = dlsym(RTLD_NEXT, "glNormalPointer");
                mm = dlsym(RTLD_NEXT, "glMatrixMode"); pm = dlsym(RTLD_NEXT, "glPushMatrix"); li = dlsym(RTLD_NEXT, "glLoadIdentity"); }
-    vp(4, 0x1406, 0, vw_pos);
-    if (use_n) np_(0x1406, 0, vw_nrm);
+    size_t n = hi - lo + 1, po, no = 0;
+    if (vr_init() && vr_alloc(n * 16, (size_t)lo * 16, &po) && (!use_n || vr_alloc(n * 12, (size_t)lo * 12, &no)))
+    {
+        memcpy(vr_base + po, &vw_pos[lo * 4], n * 16);
+        if (use_n) memcpy(vr_base + no, &vw_nrm[lo * 3], n * 12);
+        static void (*geti)(unsigned, int *);
+        if (!geti) geti = dlsym(RTLD_NEXT, "glGetIntegerv");
+        int bound = 0;
+        geti(0x8894 /* ARRAY_BUFFER_BINDING */, &bound);
+        vr_BindBuffer(0x8892, vr_buf);
+        vp(4, 0x1406, 0, (const void *)(po - (size_t)lo * 16));
+        if (use_n) np_(0x1406, 0, (const void *)(no - (size_t)lo * 12));
+        vr_BindBuffer(0x8892, (unsigned)bound);
+    }
+    else
+    {
+        vp(4, 0x1406, 0, vw_pos);
+        if (use_n) np_(0x1406, 0, vw_nrm);
+    }
     static void (*gi)(unsigned, int *); if (!gi) gi = dlsym(RTLD_NEXT, "glGetIntegerv");
     static int saved_mode; saved_mode = 0x1700; gi(0x0BA0 /* MATRIX_MODE */, &saved_mode);
     mm(0x1700); pm(); li();
@@ -3291,8 +3575,13 @@ static void vw_end(void)
     if (!vp) { vp = dlsym(RTLD_NEXT, "glVertexPointer"); np_ = dlsym(RTLD_NEXT, "glNormalPointer");
                mm = dlsym(RTLD_NEXT, "glMatrixMode"); pp = dlsym(RTLD_NEXT, "glPopMatrix"); }
     mm(0x1700); pp(); mm((unsigned)vw_active);
-    vp(vw_v.size, vw_v.type, vw_v.stride, vw_v.ptr);
-    if (vw_n.ptr) np_(vw_n.type, vw_n.stride, vw_n.ptr);
+    const void *v = vw_v.ptr, *n = vw_n.ptr;
+    unsigned va = va_begin(0x8892, &v);
+    vp(vw_v.size, vw_v.type, vw_v.stride, v);
+    va_unbind(va);
+    va = n ? va_begin(0x8892, &n) : 0;
+    if (n) np_(vw_n.type, vw_n.stride, n);
+    va_unbind(va);
     vw_active = 0;
 }
 static void vw_range_elements(int count, unsigned type, const void *idx, unsigned *lo, unsigned *hi)
@@ -3512,7 +3801,9 @@ void glDrawRangeElements(unsigned mode, unsigned start, unsigned end, int count,
     if (vw_on) vw_begin(start, end);
     static void (*real)(unsigned,unsigned,unsigned,int,unsigned,const void*) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glDrawRangeElements");
+    unsigned va = va_begin(0x8893 /* ELEMENT_ARRAY_BUFFER */, &indices);
     if (real) real(mode, start, end, count, type, indices);
+    va_unbind(va);
     vw_end();
     ws_end(ws);
 }
@@ -3535,7 +3826,9 @@ void glDrawElements(unsigned mode, int count, unsigned type, const void *indices
     if (vw_on && count > 0 && indices) { unsigned lo, hi; vw_range_elements(count, type, indices, &lo, &hi); vw_begin(lo, hi); }
     static void (*real)(unsigned, int, unsigned, const void *) = NULL;
     if (!real) real = dlsym(RTLD_NEXT, "glDrawElements");
+    unsigned va = va_begin(0x8893 /* ELEMENT_ARRAY_BUFFER */, &indices);
     if (real) real(mode, count, type, indices);
+    va_unbind(va);
     vw_end();
     ws_end(ws);
 }

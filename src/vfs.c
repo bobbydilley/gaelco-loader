@@ -9,7 +9,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/syscall.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include "chdfs.h"
@@ -148,7 +148,7 @@ int vfs_open(const char *path, int flags, mode_t mode, int *ret)
     if (!in_chd) { errno = ENOENT; *ret = -1; return 1; }
 
     const char *base = strrchr(vpath, '/');
-    int fd = (int)syscall(SYS_memfd_create, base ? base + 1 : vpath, 0);
+    int fd = memfd_create(base ? base + 1 : vpath, 0);
     if (fd < 0) { *ret = -1; return 1; }
     int r = copy_out(&cst, fd);
     if (r < 0) { close(fd); errno = -r; *ret = -1; return 1; }
@@ -254,6 +254,13 @@ static int scan_chd(void *ud, const char *name, const chdfs_stat *st)
     return scan_add(ud, name, S_ISDIR(st->mode) ? DT_DIR : S_ISLNK(st->mode) ? DT_LNK : DT_REG);
 }
 
+/* The games only sort with alphasort. Theirs is not called: under box32 it
+ * is the 64-bit libc's, which cannot read these entries. */
+static int vfs_alphasort(const struct dirent **a, const struct dirent **b)
+{
+    return strcoll((*a)->d_name, (*b)->d_name);
+}
+
 int vfs_scandir(const char *dir, struct dirent ***namelist,
                 int (*filter)(const struct dirent *),
                 int (*compar)(const struct dirent **, const struct dirent **), int *ret)
@@ -286,7 +293,7 @@ int vfs_scandir(const char *dir, struct dirent ***namelist,
         real_closedir(d);
     }
     if (!found) { errno = ENOENT; *ret = -1; return 1; }
-    if (compar) qsort(s.list, (size_t)s.n, sizeof *s.list, (int (*)(const void *, const void *))compar);
+    if (compar) qsort(s.list, (size_t)s.n, sizeof *s.list, (int (*)(const void *, const void *))vfs_alphasort);
     *namelist = s.list;
     *ret = s.n;
     return 1;

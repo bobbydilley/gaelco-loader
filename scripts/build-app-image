@@ -6,8 +6,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${PROJECT_DIR}/build}"
 
+# x86_64 (default), or aarch64: the same i386 loader run by a bundled box64
+TARGET="${1:-x86_64}"
+
 APPDIR="${PROJECT_DIR}/Gaelco.AppDir"
-OUTPUT="${PROJECT_DIR}/GaelcoLoader.AppImage"
+if [ "${TARGET}" = "aarch64" ]; then
+    OUTPUT="${PROJECT_DIR}/GaelcoLoader-aarch64.AppImage"
+else
+    OUTPUT="${PROJECT_DIR}/GaelcoLoader.AppImage"
+fi
 
 LINUXDEPLOY="${SCRIPT_DIR}/linuxdeploy-x86_64"
 LINUXDEPLOY_URL="${LINUXDEPLOY_URL:-https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage}"
@@ -20,7 +27,7 @@ export APPIMAGE_EXTRACT_AND_RUN="${APPIMAGE_EXTRACT_AND_RUN:-1}"
 # Download linuxdeploy if it isn't already vendored in scripts/
 # ----------------------------------------------------------------------
 
-if [ ! -f "${LINUXDEPLOY}" ]; then
+if [ "${TARGET}" = "x86_64" ] && [ ! -f "${LINUXDEPLOY}" ]; then
     echo "==> Downloading linuxdeploy..."
     wget -q -O "${LINUXDEPLOY}" "${LINUXDEPLOY_URL}"
     chmod +x "${LINUXDEPLOY}"
@@ -192,6 +199,22 @@ EOF
 
 echo "==> Creating AppRun"
 
+if [ "${TARGET}" = "aarch64" ]; then
+cat > "${APPDIR}/AppRun" <<'EOF'
+#!/usr/bin/env bash
+
+set -e
+
+HERE="$(dirname "$(readlink -f "$0")")"
+BIN="${HERE}/usr/bin"
+
+# box64 runs the i386 loader and game; the libraries it does not wrap
+# natively come from here (the loader sets LD_PRELOAD for the game itself)
+export BOX64_LD_LIBRARY_PATH="${HERE}/usr/lib/i386-linux-gnu:${BIN}${BOX64_LD_LIBRARY_PATH:+:${BOX64_LD_LIBRARY_PATH}}"
+
+exec "${BIN}/box64" "${BIN}/gaelco" "$@"
+EOF
+else
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env bash
 
@@ -206,6 +229,7 @@ export LD_PRELOAD="${PRELOAD}${LD_PRELOAD:+:${LD_PRELOAD}}"
 
 exec "${BIN}/gaelco" "$@"
 EOF
+fi
 
 chmod +x "${APPDIR}/AppRun"
 
@@ -225,6 +249,96 @@ Icon=gaelco
 Terminal=true
 Categories=Game;
 EOF
+
+# ----------------------------------------------------------------------
+# aarch64: bundle box64 and the i386 libraries box32 does not wrap
+# ----------------------------------------------------------------------
+
+if [ "${TARGET}" = "aarch64" ]; then
+    BOX64="${BOX64:?set BOX64 to an aarch64 box64 built with BOX32=ON}"
+    I386_LIBDIR="${I386_LIBDIR:-/usr/lib/i386-linux-gnu}"
+    APPIMAGETOOL="${SCRIPT_DIR}/appimagetool-x86_64"
+    APPIMAGETOOL_URL="${APPIMAGETOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage}"
+    RUNTIME="${SCRIPT_DIR}/runtime-aarch64"
+    RUNTIME_URL="${RUNTIME_URL:-https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64}"
+
+    if [ ! -f "${APPIMAGETOOL}" ]; then
+        echo "==> Downloading appimagetool..."
+        wget -q -O "${APPIMAGETOOL}" "${APPIMAGETOOL_URL}"
+        chmod +x "${APPIMAGETOOL}"
+    fi
+    if [ ! -f "${RUNTIME}" ]; then
+        echo "==> Downloading the aarch64 AppImage runtime..."
+        wget -q -O "${RUNTIME}" "${RUNTIME_URL}"
+    fi
+
+    echo "==> Adding box64"
+    file "${BOX64}"
+    cp "${BOX64}" "${APPDIR}/usr/bin/box64"
+    chmod +x "${APPDIR}/usr/bin/box64"
+
+    # box32 runs these natively from the host (box64's src/wrapped32)
+    WRAPPED=" ld-linux.so.2 libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 libresolv.so.2 \
+libGL.so.1 libGLX.so.0 libGLU.so.1 libEGL.so.1 libgbm.so.1 libdrm.so.2 \
+libX11.so.6 libX11-xcb.so.1 libxcb.so.1 libXext.so.6 libXi.so.6 libXrandr.so.2 libXrender.so.1 \
+libXfixes.so.3 libXcursor.so.1 libXcomposite.so.1 libXdamage.so.1 libXxf86vm.so.1 libXss.so.1 \
+libXinerama.so.1 libSDL2-2.0.so.0 libasound.so.2 libuuid.so.1 libudev.so.1 libfreetype.so.6 \
+libfontconfig.so.1 libexpat.so.1 libdbus-1.so.3 libopenal.so.1 libpulse-simple.so.0 "
+
+    needed() {
+        readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | tr '\n' ' '
+    }
+
+    # the loader's libraries, and those of the games themselves
+    NEED="libglut.so.3 libXmu.so.6 $(needed "${APPDIR}/usr/bin/gaelco") $(needed "${APPDIR}/usr/bin/gaelco-preload.so")"
+
+    echo "==> Adding i386 libraries"
+    mkdir -p "${APPDIR}/usr/lib/i386-linux-gnu"
+    SEEN=" "
+    for _ in $(seq 100); do
+        set -- ${NEED}
+        [ $# -gt 0 ] || break
+        lib="$1"
+        shift
+        NEED="$*"
+        case "${SEEN}${WRAPPED}" in *" ${lib} "*) continue ;; esac
+        SEEN="${SEEN}${lib} "
+        src="${I386_LIBDIR}/${lib}"
+        if [ ! -e "${src}" ]; then
+            echo "ERROR: ${src} not found"
+            exit 1
+        fi
+        echo "    ${lib}"
+        cp -L "${src}" "${APPDIR}/usr/lib/i386-linux-gnu/${lib}"
+        NEED="${NEED} $(needed "${src}")"
+    done
+
+    # a glvnd freeglut links the GL dispatch libraries, which box32 does not wrap
+    glut="${APPDIR}/usr/lib/i386-linux-gnu/libglut.so.3"
+    for l in libOpenGL.so.0 libGLX.so.0; do
+        if readelf -d "${glut}" | grep -q "\[${l}\]"; then
+            patchelf --replace-needed "${l}" libGL.so.1 "${glut}"
+        fi
+    done
+
+    cp "${ICON}" "${APPDIR}/gaelco.svg"
+    ln -sf gaelco.svg "${APPDIR}/.DirIcon"
+
+    echo "==> Building AppImage..."
+    rm -f "${OUTPUT}"
+    ARCH=aarch64 "${APPIMAGETOOL}" --runtime-file "${RUNTIME}" "${APPDIR}" "${OUTPUT}"
+
+    echo "==> Removing AppDir..."
+    rm -rf "${APPDIR}"
+
+    echo
+    echo "=========================================="
+    echo " AppImage created:"
+    echo
+    echo " ${OUTPUT}"
+    echo "=========================================="
+    exit 0
+fi
 
 # ----------------------------------------------------------------------
 # Run linuxdeploy (bundles the loader's i386 dependencies into the AppDir)
